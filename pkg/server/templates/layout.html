@@ -18,8 +18,10 @@
     <script>
         // Early theme detection to prevent FOUC
         (function () {
-            const savedTheme = localStorage.getItem('theme');
-            if (savedTheme) {
+            let savedTheme;
+            try { savedTheme = localStorage.getItem('theme'); } catch {}
+            if (savedTheme === 'light' || savedTheme === 'dark') {
+                document.documentElement.setAttribute('data-saved-theme', '');
                 document.documentElement.setAttribute('data-theme', savedTheme);
             } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
                 document.documentElement.setAttribute('data-theme', 'dark');
@@ -32,162 +34,110 @@
         window.urlBase = "{{.URLBase}}";
     </script>
 </head>
-<body class="min-h-screen bg-base-200 flex flex-col">
-<div class="toast-container fixed bottom-4 right-4 z-50 space-y-2">
-</div>
-
-<header class="navbar tessarr-navbar bg-base-100/95 sticky top-0 z-40 backdrop-blur-sm">
-    <div class="navbar-start">
-        <div class="dropdown">
-            <div tabindex="0" role="button" class="btn btn-ghost lg:hidden">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h8m-8 6h16"/>
-                </svg>
-            </div>
-            <ul class="menu menu-sm dropdown-content mt-3 z-[1] p-2 shadow-lg bg-base-100 rounded-box w-52 border border-base-300">
-                <li><a href="{{.URLBase}}" class="{{if eq .Page " index"}}menu-active{{end}}">
-                    <i class="bi bi-grid-3x3-gap text-primary"></i>Dashboard
-                    </a></li>
-                <li><a href="{{.URLBase}}download" class="{{if eq .Page " download"}}menu-active{{end}}">
-                    <i class="bi bi-cloud-download text-secondary"></i>Download
-                    </a></li>
-                <li><a href="{{.URLBase}}browse" class="{{if eq .Page " browse"}}menu-active{{end}}">
-                    <i class="bi bi-folder2-open text-primary"></i>Browse
-                    </a></li>
-                <li><a href="{{.URLBase}}repair" class="{{if eq .Page " repair"}}menu-active{{end}}">
-                    <i class="bi bi-wrench-adjustable text-accent"></i>Repair
-                    </a></li>
-                <li><a href="{{.URLBase}}settings" class="{{if eq .Page " config"}}menu-active{{end}}">
-                    <i class="bi bi-gear text-info"></i>Settings
-                    </a></li>
-                <li><a href="{{.URLBase}}logs" target="_blank">
-                    <i class="bi bi-journal-text text-warning"></i>Logs
-                </a></li>
-            </ul>
-        </div>
-        <a class="btn btn-ghost text-xl font-bold group" href="{{.URLBase}}">
-            <img src="{{.URLBase}}images/logo.png" alt="Tessarr Logo" class="w-8 h-8 inline-block mr-2">
-            <span class="tessarr-brand-name hidden sm:inline">Tessarr</span>
+<body class="bg-base-200">
+<div class="toast-container fixed bottom-4 right-4 z-50 space-y-2"></div>
+{{ $auth := or (eq .Page "login") (eq .Page "register") }}
+{{ if not $auth }}
+<a class="app-skip" href="#content">Skip to content</a>
+{{ end }}
+<div class="{{if $auth}}app-auth{{else}}app-shell{{end}}">
+    <aside class="app-sidebar">
+        {{ if not $auth }}
+        <a class="app-brand" href="{{.URLBase}}" aria-label="Tessarr home">
+            <img src="{{.URLBase}}images/logo.png" width="34" height="34" alt="">
+            <span>Tessarr</span>
         </a>
-    </div>
-
-    <div class="navbar-center hidden lg:flex">
-        <ul class="menu menu-horizontal px-1 gap-1">
-            <li><a href="{{.URLBase}}" class="{{if eq .Page " index"}}menu-active{{end}} tooltip tooltip-bottom"
-                data-tip="Dashboard">
-                <i class="bi bi-grid-3x3-gap"></i>
-                <span class="hidden xl:inline">Dashboard</span>
-                </a></li>
-            <li><a href="{{.URLBase}}download" class="{{if eq .Page " download"}}menu-active{{end}} tooltip
-                tooltip-bottom" data-tip="Add Downloads">
-                <i class="bi bi-cloud-download"></i>
-                <span class="hidden xl:inline">Download</span>
-                </a></li>
-            <li><a href="{{.URLBase}}browse" class="{{if eq .Page " browse"}}menu-active{{end}} tooltip tooltip-bottom"
-                data-tip="Browse Torrents">
-                <i class="bi bi-folder2-open"></i>
-                <span class="hidden xl:inline">Browse</span>
-                </a></li>
-            <li><a href="{{.URLBase}}repair" class="{{if eq .Page " repair"}}menu-active{{end}} tooltip tooltip-bottom"
-                data-tip="Repair Media">
-                <i class="bi bi-wrench-adjustable"></i>
-                <span class="hidden xl:inline">Repair</span>
-                </a></li>
-            <li><a href="{{.URLBase}}settings" class="{{if eq .Page " config"}}menu-active{{end}} tooltip
-                tooltip-bottom" data-tip="Settings">
-                <i class="bi bi-gear"></i>
-                <span class="hidden xl:inline">Settings</span>
-                </a></li>
-            <li><a href="{{.URLBase}}debug/logs" target="_blank" class="tooltip tooltip-bottom" data-tip="System Logs">
-                <i class="bi bi-journal-text"></i>
-                <span class="hidden xl:inline">Logs</span>
-            </a></li>
-        </ul>
-    </div>
-
-    <div class="navbar-end">
-        <div class="flex items-center gap-3">
-            <div class="tooltip tooltip-left">
-                <label class="swap swap-rotate btn btn-ghost btn-circle hover:bg-base-300 transition-colors">
-                    <input type="checkbox" id="themeToggle" class="theme-controller"/>
-                    <i class="swap-off bi bi-sun text-lg text-warning"></i>
-                    <i class="swap-on bi bi-moon-stars text-lg text-info"></i>
-                </label>
-            </div>
-
-            <div class="tooltip tooltip-left" data-tip="System Statistics">
-                <a href="{{.URLBase}}stats" class="btn btn-ghost btn-sm hover:bg-base-300 transition-colors">
-                    <i class="bi bi-graph-up text-lg"></i>
-                    <span class="hidden md:inline ml-1">Stats</span>
-                </a>
-            </div>
-
-            <div class="tooltip tooltip-left" data-tip="Current Version">
-                <div class="badge badge-primary font-mono text-xs hover:badge-primary-focus transition-colors cursor-pointer"
-                     id="version-badge">
-                    Loading...
+        <nav class="app-nav" aria-label="Main">
+            <a href="{{.URLBase}}" {{if eq .Page "index"}}aria-current="page"{{end}}>
+                <i class="bi bi-list-ul" aria-hidden="true"></i>Queue
+            </a>
+            <a href="{{.URLBase}}browse" {{if eq .Page "browse"}}aria-current="page"{{end}}>
+                <i class="bi bi-folder2-open" aria-hidden="true"></i>Browse
+            </a>
+            <a href="{{.URLBase}}repair" {{if eq .Page "repair"}}aria-current="page"{{end}}>
+                <i class="bi bi-wrench-adjustable" aria-hidden="true"></i>Repair
+            </a>
+            <a href="{{.URLBase}}stats" {{if eq .Page "stats"}}aria-current="page"{{end}}>
+                <i class="bi bi-activity" aria-hidden="true"></i>Activity
+            </a>
+            <a href="{{.URLBase}}settings" {{if eq .Page "config"}}aria-current="page"{{end}}>
+                <i class="bi bi-sliders" aria-hidden="true"></i>Settings
+            </a>
+        </nav>
+        <div class="app-mosaic" aria-hidden="true"></div>
+        {{ end }}
+        <div class="app-utilities">
+            <span id="version-badge" aria-label="Version"></span>
+            <label class="app-theme" title="Toggle dark mode">
+                <input type="checkbox" id="themeToggle" class="sr-only" aria-label="Dark mode">
+                <i class="bi bi-sun" aria-hidden="true"></i>
+                <i class="bi bi-moon-stars" aria-hidden="true"></i>
+            </label>
+        </div>
+    </aside>
+    <div class="app-workspace">
+        <main id="content" tabindex="-1">
+            {{ if not $auth }}
+            <header class="app-heading">
+                <h1>{{.Title}}{{if eq .Page "index"}} <span id="queueCount" class="app-count" hidden></span>{{end}}</h1>
+                <div class="app-actions">
+                    {{ if eq .Page "stats" }}
+                    <button id="refresh-stats" type="button" class="app-button">
+                        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Refresh
+                    </button>
+                    <a href="{{.URLBase}}debug/logs" target="_blank" rel="noopener noreferrer" class="app-button">
+                        <i class="bi bi-journal-text" aria-hidden="true"></i>Logs
+                    </a>
+                    {{ end }}
+                    {{ if ne .Page "download" }}
+                    <a href="{{.URLBase}}download" class="app-button app-primary">
+                        <i class="bi bi-plus-lg" aria-hidden="true"></i>Add download
+                    </a>
+                    {{ end }}
+                </div>
+            </header>
+            {{ end }}
+            {{ if eq .Page "index" }}
+            {{ template "index" . }}
+            {{ else if eq .Page "browse" }}
+            {{ template "browse" . }}
+            {{ else if eq .Page "download" }}
+            {{ template "download" . }}
+            {{ else if eq .Page "repair" }}
+            {{ template "repair" . }}
+            {{ else if eq .Page "stats" }}
+            {{ template "stats" . }}
+            {{ else if eq .Page "config" }}
+            {{ template "config" . }}
+            {{ else if eq .Page "login" }}
+            {{ template "login" . }}
+            {{ else if eq .Page "register" }}
+            {{ template "register" . }}
+            {{ else if eq .Page "setup" }}
+            {{ template "setup" . }}
+            {{ else }}
+            <div class="hero min-h-96">
+                <div class="hero-content text-center">
+                    <div class="max-w-md">
+                        <h1 class="text-5xl font-bold text-error">404</h1>
+                        <p class="py-6">Page not found. The page you're looking for doesn't exist.</p>
+                        <a href="{{.URLBase}}" class="btn btn-primary">Go Home</a>
+                    </div>
                 </div>
             </div>
-        </div>
+            {{ end }}
+        </main>
+        <footer class="app-footer">
+            <span>Many sources. One library.</span>
+            <nav aria-label="Resources">
+                {{ if not $auth }}<a href="{{.URLBase}}debug/logs" target="_blank" rel="noopener noreferrer">Logs</a>{{ end }}
+                <a href="https://github.com/Trifocals3537/tessarr" target="_blank" rel="noopener noreferrer">GitHub</a>
+                <a href="https://github.com/Trifocals3537/tessarr/tree/main/docs/src/content/docs" target="_blank" rel="noopener noreferrer" id="docs-link">Documentation</a>
+                <a href="https://github.com/Trifocals3537/tessarr/issues" target="_blank" rel="noopener noreferrer">Report issue</a>
+            </nav>
+        </footer>
     </div>
-</header>
-
-<main class="flex-1 container mx-auto px-4 py-6">
-    {{ if eq .Page "index" }}
-    {{ template "index" . }}
-    {{ else if eq .Page "browse" }}
-    {{ template "browse" . }}
-    {{ else if eq .Page "download" }}
-    {{ template "download" . }}
-    {{ else if eq .Page "repair" }}
-    {{ template "repair" . }}
-    {{ else if eq .Page "stats" }}
-    {{ template "stats" . }}
-    {{ else if eq .Page "config" }}
-    {{ template "config" . }}
-    {{ else if eq .Page "login" }}
-    {{ template "login" . }}
-    {{ else if eq .Page "register" }}
-    {{ template "register" . }}
-    {{ else if eq .Page "setup" }}
-    {{ template "setup" . }}
-    {{ else }}
-    <div class="hero min-h-96">
-        <div class="hero-content text-center">
-            <div class="max-w-md">
-                <h1 class="text-5xl font-bold text-error">404</h1>
-                <p class="py-6">Page not found. The page you're looking for doesn't exist.</p>
-                <a href="{{.URLBase}}" class="btn btn-primary">Go Home</a>
-            </div>
-        </div>
-    </div>
-    {{ end }}
-</main>
-
-<footer class="footer footer-center p-6 bg-base-300 text-base-content border-t border-base-200 md:footer-horizontal">
-	<aside class="text-sm opacity-70">
-		<span class="font-semibold">Tessarr</span>
-		<span>Many sources. One library.</span>
-	</aside>
-    <aside class="grid-flow-col gap-4">
-        <a href="https://github.com/Trifocals3537/tessarr" target="_blank" rel="noopener noreferrer"
-           class="link link-hover flex items-center gap-2 hover:text-primary transition-colors">
-            <i class="bi bi-github text-lg"></i>
-            <span>GitHub</span>
-        </a>
-        <a href="https://github.com/Trifocals3537/tessarr/tree/beta/docs/src/content/docs" target="_blank"
-           rel="noopener noreferrer" id="docs-link"
-           class="link link-hover flex items-center gap-2 hover:text-primary transition-colors">
-            <i class="bi bi-book text-lg"></i>
-            <span>Documentation</span>
-        </a>
-        <a href="https://github.com/Trifocals3537/tessarr/issues" target="_blank" rel="noopener noreferrer"
-           class="link link-hover flex items-center gap-2 hover:text-error transition-colors">
-            <i class="bi bi-bug-fill text-error text-lg"></i>
-            <span>Report Issue</span>
-        </a>
-    </aside>
-</footer>
+</div>
 
 <script src="{{.URLBase}}assets/js/jquery-3.7.1.min.js"></script>
 <script src="{{.URLBase}}assets/js/common.js"></script>

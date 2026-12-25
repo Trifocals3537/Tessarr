@@ -171,7 +171,7 @@ func (s *Server) IndexHandler(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"URLBase":    cfg.URLBase,
 		"Page":       "index",
-		"Title":      "Queues",
+		"Title":      "Queue",
 		"SetupError": cfg.SetupError(),
 	}
 	err := s.templates.ExecuteTemplate(w, "layout", data)
@@ -189,7 +189,7 @@ func (s *Server) DownloadHandler(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"URLBase":                 cfg.URLBase,
 		"Page":                    "download",
-		"Title":                   "Download",
+		"Title":                   "Add download",
 		"Debrids":                 debrids,
 		"HasMultiDebrid":          len(debrids) > 1,
 		"downloadFolder":          cfg.DownloadFolder,
@@ -221,7 +221,7 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"URLBase":    cfg.URLBase,
 		"Page":       "config",
-		"Title":      "Config",
+		"Title":      "Settings",
 		"SetupError": cfg.SetupError(),
 	}
 	err := s.templates.ExecuteTemplate(w, "layout", data)
@@ -235,7 +235,7 @@ func (s *Server) StatsHandler(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"URLBase": cfg.URLBase,
 		"Page":    "stats",
-		"Title":   "Statistics",
+		"Title":   "Activity",
 	}
 	err := s.templates.ExecuteTemplate(w, "layout", data)
 	if err != nil {
@@ -248,7 +248,7 @@ func (s *Server) BrowseHandler(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"URLBase":    cfg.URLBase,
 		"Page":       "browse",
-		"Title":      "Browse Torrents",
+		"Title":      "Browse",
 		"SetupError": cfg.SetupError(),
 	}
 	err := s.templates.ExecuteTemplate(w, "layout", data)

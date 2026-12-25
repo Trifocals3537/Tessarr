@@ -2,15 +2,18 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	json "github.com/bytedance/sonic"
 
@@ -583,7 +586,7 @@ func (s *Server) handleGetTorrents(w http.ResponseWriter, r *http.Request) {
 		categories = append(categories, c)
 	}
 
-	utils.JSONResponse(w, map[string]any{
+	response := map[string]any{
 		"torrents":    paginatedTorrents,
 		"total":       total,
 		"page":        page,
@@ -592,41 +595,71 @@ func (s *Server) handleGetTorrents(w http.ResponseWriter, r *http.Request) {
 		"has_prev":    page > 1,
 		"has_next":    page < totalPages,
 		"categories":  categories,
-	}, http.StatusOK)
+	}
+	if r.URL.Query().Get("include_health") == "1" {
+		response["file_checks"] = queueFileChecks(paginatedTorrents, config.Get().FolderNaming, s.manager.Storage().GetEntryHealth)
+	}
+	utils.JSONResponse(w, response, http.StatusOK)
 }
 
-// sortQueuedTorrents sorts torrents based on the given field and order
-func sortQueuedTorrents(torrents []*storage.Entry, sortBy, sortOrder string) {
-	if len(torrents) == 0 {
-		return
-	}
+type queueFileCheck struct {
+	Status        storage.HealthStatus `json:"status"`
+	LastCheckedAt time.Time            `json:"last_checked_at,omitzero"`
+}
 
-	less := func(i, j int) bool {
-		var result bool
+// Look up stored evidence only for the displayed page. Folder names can be
+// reused or shared, so a name match alone cannot establish file ownership.
+func queueFileChecks(page []*storage.Entry, naming config.WebDavFolderNaming, lookup func(string) (*storage.EntryHealth, error)) map[string]queueFileCheck {
+	checks := make(map[string]queueFileCheck)
+	for _, entry := range page {
+		if entry.State != storage.EntryStatePausedUP || entry.InfoHash == "" {
+			continue
+		}
+		health, err := lookup(storage.GetTorrentFolder(naming, entry))
+		if err != nil || health == nil || health.Cleared || health.Archived ||
+			health.OwnerInfoHash != entry.InfoHash || (health.Protocol != "" && health.Protocol != entry.Protocol) {
+			continue
+		}
+		status := health.Status
+		if health.Dirty && status != storage.HealthRepairing {
+			status = storage.HealthStale
+		}
+		if status == storage.HealthHealthy && (health.LastCheckedAt.IsZero() ||
+			(!health.NextCheckDueAt.IsZero() && !health.NextCheckDueAt.After(time.Now()))) {
+			status = storage.HealthStale
+		}
+		checks[entry.InfoHash] = queueFileCheck{Status: status, LastCheckedAt: health.LastCheckedAt}
+	}
+	return checks
+}
+
+// Keep page boundaries stable across refreshes when many entries have the
+// same progress, size or timestamp.
+func sortQueuedTorrents(torrents []*storage.Entry, sortBy, sortOrder string) {
+	slices.SortFunc(torrents, func(a, b *storage.Entry) int {
+		var order int
 		switch sortBy {
 		case "name":
-			result = strings.ToLower(torrents[i].Name) < strings.ToLower(torrents[j].Name)
+			order = cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		case "size":
-			result = torrents[i].Size < torrents[j].Size
-		case "added_on":
-			result = torrents[i].AddedOn.Before(torrents[j].AddedOn)
+			order = cmp.Compare(a.Size, b.Size)
 		case "progress":
-			result = torrents[i].Progress < torrents[j].Progress
+			order = cmp.Compare(a.Progress, b.Progress)
 		case "category":
-			result = strings.ToLower(torrents[i].Category) < strings.ToLower(torrents[j].Category)
+			order = cmp.Compare(strings.ToLower(a.Category), strings.ToLower(b.Category))
 		case "state":
-			result = torrents[i].State < torrents[j].State
+			order = cmp.Compare(a.State, b.State)
 		default:
-			result = torrents[i].AddedOn.Before(torrents[j].AddedOn)
+			order = a.AddedOn.Compare(b.AddedOn)
 		}
-
+		if order == 0 {
+			return cmp.Compare(a.InfoHash, b.InfoHash)
+		}
 		if sortOrder == "desc" {
-			return !result
+			return -order
 		}
-		return result
-	}
-
-	sort.Slice(torrents, less)
+		return order
+	})
 }
 
 func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {

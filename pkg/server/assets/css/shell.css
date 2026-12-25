@@ -102,7 +102,7 @@
     overflow: hidden;
     margin-top: auto;
     height: 12rem;
-    mask-image: linear-gradient(145deg, transparent 25%, #0006);
+    mask-image: linear-gradient(215deg, transparent 25%, #0006);
 }
 
 .app-mosaic::before {
@@ -142,6 +142,8 @@
 .app-workspace main { flex: 1; min-width: 0; }
 .app-workspace main:focus { outline: none; }
 .app-workspace .card { border: 1px solid var(--app-line); box-shadow: none; }
+.app-workspace .label { white-space: normal; max-width: 100%; }
+.app-workspace .divider:has(> span) { height: auto; min-height: 1rem; white-space: normal; text-align: center; }
 .app-workspace :is(button, a, input, select, summary):focus-visible {
     outline: 2px solid var(--color-primary);
     outline-offset: 2px;

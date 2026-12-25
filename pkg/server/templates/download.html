@@ -16,9 +16,9 @@
         <div class="card-body">
             <form id="downloadForm" enctype="multipart/form-data" class="space-y-6">
                 <div class="flex flex-col gap-4">
-                    <div class="flex gap-4">
-                        <div class="fieldset flex-1">
-                            <label class="label">
+                    <div class="flex flex-col lg:flex-row gap-4">
+                        <div class="fieldset flex-1 grid-cols-1">
+                            <label class="label flex-col items-start" for="magnetURI">
                                 <span class="label-text font-semibold">
                                     <i class="bi bi-file-earmark-arrow-up mr-2 text-secondary"></i>Magnets, Infohashes, or Torrent Files
                                 </span>
@@ -36,10 +36,10 @@
                                    accept=".torrent">
                         </div>
 
-                        <div class="divider divider-horizontal">OR</div>
+                        <div class="divider lg:divider-horizontal">OR</div>
 
-                        <div class="fieldset flex-1">
-                            <label class="label">
+                        <div class="fieldset flex-1 grid-cols-1">
+                            <label class="label flex-col items-start" for="nzbURL">
                                 <span class="label-text font-semibold">
                                     <i class="bi bi-newspaper mr-2 text-accent"></i>NZB URLs or Upload
                                 </span>

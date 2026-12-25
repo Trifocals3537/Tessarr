@@ -3,7 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
-	"path/filepath"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +19,9 @@ import (
 
 // BrowseEntry represents a file or folder in the browse view
 type BrowseEntry struct {
+	Protocol     config.Protocol `json:"protocol,omitempty"`
+	Check        *browseCheck    `json:"check,omitempty"`
+	fileID       string
 	Infohash     string `json:"infohash,omitempty"`
 	Name         string `json:"name"`
 	Path         string `json:"path"`
@@ -28,6 +31,49 @@ type BrowseEntry struct {
 	InfoHash     string `json:"info_hash,omitempty"`  // For torrent folders
 	CanDelete    bool   `json:"can_delete,omitempty"` // Whether this can be deleted
 	ActiveDebrid string `json:"active_debrid"`
+}
+
+type browseCheck struct {
+	queueFileCheck
+	Entry      string `json:"entry"`
+	Files      int    `json:"files"`
+	Broken     int    `json:"broken"`
+	FailedFile bool   `json:"failed_file,omitempty"`
+}
+
+// Read stored evidence once per visible entry. A folder check describes the
+// whole entry. Only mark a specific file when its own failure matches.
+func addBrowseChecks(rows []BrowseEntry, parent string, lookup func(string) (*storage.EntryHealth, error)) {
+	var health *storage.EntryHealth
+	if parent != "" {
+		health, _ = lookup(parent)
+	}
+	for i := range rows {
+		row := &rows[i]
+		if row.InfoHash == "" {
+			continue
+		}
+		if parent == "" {
+			health, _ = lookup(row.Name)
+		}
+		check := storedCheck(health, row.InfoHash, row.Protocol)
+		if check == nil {
+			continue
+		}
+		row.Check = &browseCheck{queueFileCheck: *check, Entry: health.EntryName,
+			Files: health.FileCount, Broken: health.BrokenCount}
+		if parent == "" || check.Status != storage.HealthBroken {
+			continue
+		}
+		for _, file := range health.BrokenFiles {
+			if file.FileName == row.Name && file.InfoHash == row.InfoHash &&
+				(file.FileID == "" || file.FileID == row.fileID) &&
+				(file.Size == 0 || file.Size == row.Size) {
+				row.Check.FailedFile = true
+				break
+			}
+		}
+	}
 }
 
 // BrowseResponse is the response for browse requests
@@ -116,10 +162,14 @@ func (s *Server) handleBrowseMount(w http.ResponseWriter, r *http.Request) {
 	sortBy, sortOrder := getBrowseSortParams(r)
 
 	children := s.manager.GetEntries()
+	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
 
 	// Convert to browse entries
 	entries := make([]BrowseEntry, 0, len(children))
 	for _, child := range children {
+		if search != "" && !strings.Contains(strings.ToLower(child.Name()), search) {
+			continue
+		}
 		entries = append(entries, BrowseEntry{
 			Name:         child.Name(),
 			Path:         "/" + child.Name(),
@@ -137,7 +187,7 @@ func (s *Server) handleBrowseMount(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 
 	var paginatedEntries []BrowseEntry
-	if offset < total {
+	if page <= totalPages {
 		end := min(offset+limit, total)
 		paginatedEntries = entries[offset:end]
 	} else {
@@ -185,20 +235,15 @@ func (s *Server) handleBrowseGroup(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// GetReader torrent info hash for deletion support
-		canDelete := false
-		if child.IsDir() {
-			canDelete = true
-		}
-
 		entries = append(entries, BrowseEntry{
+			Protocol:     child.Protocol(),
 			Name:         child.Name(),
 			Path:         "/" + group + "/" + child.Name(),
 			Size:         child.Size(),
 			ModTime:      child.ModTime().Format("2006-01-02 15:04:05"),
 			IsDir:        child.IsDir(),
 			InfoHash:     child.InfoHash(),
-			CanDelete:    canDelete,
+			CanDelete:    child.IsDir() && child.CanDelete() && child.InfoHash() != "",
 			ActiveDebrid: child.ActiveDebrid(),
 		})
 	}
@@ -210,11 +255,14 @@ func (s *Server) handleBrowseGroup(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 
 	var paginatedEntries []BrowseEntry
-	if offset < total {
+	if page <= totalPages {
 		end := min(offset+limit, total)
 		paginatedEntries = entries[offset:end]
 	} else {
 		paginatedEntries = []BrowseEntry{}
+	}
+	if r.URL.Query().Get("include_health") == "1" {
+		addBrowseChecks(paginatedEntries, "", s.manager.Storage().GetEntryHealth)
 	}
 
 	utils.JSONResponse(w, BrowseResponse{
@@ -265,7 +313,8 @@ func (s *Server) handleBrowseTorrentFiles(w http.ResponseWriter, r *http.Request
 
 		entries = append(entries, BrowseEntry{
 			Name:         child.Name(),
-			Path:         filepath.Join(pathParts...),
+			Path:         path.Join(pathParts...),
+			fileID:       child.FileID(),
 			Size:         child.Size(),
 			ModTime:      child.ModTime().Format("2006-01-02 15:04:05"),
 			IsDir:        child.IsDir(),
@@ -281,13 +330,16 @@ func (s *Server) handleBrowseTorrentFiles(w http.ResponseWriter, r *http.Request
 	offset := (page - 1) * limit
 
 	var paginatedEntries []BrowseEntry
-	if offset < total {
+	if page <= totalPages {
 		end := min(offset+limit, total)
 		paginatedEntries = entries[offset:end]
 	} else {
 		paginatedEntries = []BrowseEntry{}
 	}
 
+	if r.URL.Query().Get("include_health") == "1" {
+		addBrowseChecks(paginatedEntries, torrent, s.manager.Storage().GetEntryHealth)
+	}
 	parentPath := "/" + group
 
 	currentPath := parentPath + "/" + torrent

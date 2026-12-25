@@ -1,172 +1,98 @@
 {{ define "download" }}
-<div class="space-y-6">
+<form id="downloadForm" class="workflow add-download" enctype="multipart/form-data" method="post"
+      data-limit="{{.MaxImportItems}}" data-max-file="{{.MaxMetadataBytes}}" data-max-total="{{.MaxImportBytes}}"
+      data-source="{{if and .HasUsenet (not .Debrids)}}usenet{{else}}torrent{{end}}">
     {{ if .SetupError }}
-    <div role="alert" class="alert alert-warning">
-        <i class="bi bi-exclamation-triangle text-xl"></i>
-        <div>
-            <h3 class="font-bold">Configuration Required</h3>
-            <div class="text-sm">Your configuration is incomplete({{ .SetupError }}) Please complete the setup in the <a
-                    href="{{.URLBase}}settings" class="link link-hover font-semibold">Settings page</a>.
+    <div class="work-note warn" role="alert">{{.SetupError}} <a href="{{.URLBase}}settings">Review settings</a></div>
+    {{ end }}
+    <fieldset id="addFields">
+        <div class="work-tabs" role="group" aria-label="Download source">
+            <button type="button" data-source="torrent" aria-controls="torrentInput" aria-pressed="true">
+                <i class="bi bi-magnet" aria-hidden="true"></i>Torrent <span id="torrentCount" class="app-count" hidden></span>
+            </button>
+            <button type="button" data-source="usenet" aria-controls="usenetInput" aria-pressed="false">
+                <i class="bi bi-newspaper" aria-hidden="true"></i>Usenet <span id="usenetCount" class="app-count" hidden></span>
+            </button>
+        </div>
+        <div class="add-main">
+            <section class="work-panel add-input">
+                <div id="torrentInput" class="work-stack">
+                    <label for="magnetURI">Magnets, info hashes or torrent URLs</label>
+                    <textarea id="magnetURI" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Paste one link or hash per line"></textarea>
+                    <label class="add-drop">
+                        <i class="bi bi-cloud-arrow-up" aria-hidden="true"></i>
+                        <span>Drop files or <strong>choose .torrent files</strong></span>
+                        <input class="sr-only" type="file" id="torrentFiles" accept=".torrent" multiple>
+                    </label>
+                </div>
+                <div id="usenetInput" class="work-stack" hidden>
+                    <label for="nzbURL">NZB URLs</label>
+                    <textarea id="nzbURL" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Paste one NZB URL per line"></textarea>
+                    <label class="add-drop">
+                        <i class="bi bi-cloud-arrow-up" aria-hidden="true"></i>
+                        <span>Drop files or <strong>choose .nzb files</strong></span>
+                        <input class="sr-only" type="file" id="nzbFile" accept=".nzb" multiple>
+                    </label>
+                </div>
+                <ul id="stagedFiles" aria-label="Files to add" hidden></ul>
+                <p class="work-muted">Add up to {{.MaxImportItems}} items. Both sources can share a batch.</p>
+            </section>
+            <section class="work-panel add-options" aria-label="Download options">
+                <div id="torrentProvider" class="work-field">
+                    <label for="debrid">Torrent provider</label>
+                    <select id="debrid" {{if not .Debrids}}disabled{{end}}>
+                        {{if .Debrids}}
+                        <option value="">Automatic{{if eq (len .Debrids) 1}} · {{index .Debrids 0}}{{end}}</option>
+                        {{range .Debrids}}<option value="{{.}}">{{.}}</option>{{end}}
+                        {{else}}<option value="">No provider configured</option>{{end}}
+                    </select>
+                    <span class="work-muted" id="categoryProvider" hidden></span>
+                    {{if not .Debrids}}<a class="work-link" href="{{.URLBase}}settings">Configure a torrent provider</a>{{end}}
+                </div>
+                <div id="usenetProvider" class="work-field" hidden>
+                    <span>Usenet provider</span>
+                    {{if .HasUsenet}}<p class="work-muted">Automatic · Uses your Usenet settings</p>
+                    {{else}}<a class="work-link" href="{{.URLBase}}settings">Configure a Usenet provider</a>{{end}}
+                </div>
+                <div class="work-field">
+                    <label for="arr">Category <span class="work-muted">Optional</span></label>
+                    <input type="text" id="arr" list="arrOptions" placeholder="Choose or enter a category">
+                    <datalist id="arrOptions">{{range .Categories}}<option value="{{.Name}}" data-provider="{{.Provider}}"></option>{{end}}</datalist>
+                </div>
+                <div class="work-field">
+                    <label for="downloadAction">After transfer</label>
+                    <select id="downloadAction">
+                        <option value="symlink">Create symlinks</option>
+                        <option value="strm">Create STRM files</option>
+                        <option value="download">Download files</option>
+                        <option value="none">No action</option>
+                    </select>
+                </div>
+                <details>
+                    <summary>Advanced options</summary>
+                    <div class="work-stack">
+                        <div class="work-field">
+                            <label for="downloadFolder">Download folder</label>
+                            <input id="downloadFolder" type="text" placeholder="{{if .DownloadFolder}}{{.DownloadFolder}}{{else}}Server default{{end}}">
+                        </div>
+                        <label class="work-check" id="uncachedOption"><input type="checkbox" id="downloadUncached">Allow uncached torrents</label>
+                        <label class="work-check" id="trackerOption"><input type="checkbox" id="rmTrackerUrls" {{if .AlwaysRmTrackerUrls}}checked disabled{{end}}>Remove tracker URLs{{if .AlwaysRmTrackerUrls}} (required by settings){{end}}</label>
+                        <label class="work-check"><input type="checkbox" id="skipMultiSeason">Skip multi-season checks</label>
+                    </div>
+                </details>
+            </section>
+        </div>
+        <div class="work-between">
+            <span id="addSummary" class="work-muted" role="status"></span>
+            <div class="app-actions">
+                <a class="app-button" href="{{.URLBase}}">Cancel</a>
+                <button class="app-button app-primary" type="submit" id="submitDownload">Add to queue</button>
             </div>
         </div>
-    </div>
-    {{ end }}
-
-    <div class="card bg-base-100 shadow-xl">
-        <div class="card-body">
-            <form id="downloadForm" enctype="multipart/form-data" class="space-y-6">
-                <div class="flex flex-col gap-4">
-                    <div class="flex flex-col lg:flex-row gap-4">
-                        <div class="fieldset flex-1 grid-cols-1">
-                            <label class="label flex-col items-start" for="magnetURI">
-                                <span class="label-text font-semibold">
-                                    <i class="bi bi-file-earmark-arrow-up mr-2 text-secondary"></i>Magnets, Infohashes, or Torrent Files
-                                </span>
-                                <span class="text-sm opacity-70">Paste magnet links, infohashes, or upload .torrent files</span>
-                            </label>
-                            <textarea class="textarea h-24 font-mono text-sm mb-2"
-                                      id="magnetURI"
-                                      name="urls"
-                                      placeholder="Paste magnet links, torrent URLs, or infohashes here, one per line..."></textarea>
-                            <input type="file"
-                                   class="file-input w-full"
-                                   id="torrentFiles"
-                                   name="torrents"
-                                   multiple
-                                   accept=".torrent">
-                        </div>
-
-                        <div class="divider lg:divider-horizontal">OR</div>
-
-                        <div class="fieldset flex-1 grid-cols-1">
-                            <label class="label flex-col items-start" for="nzbURL">
-                                <span class="label-text font-semibold">
-                                    <i class="bi bi-newspaper mr-2 text-accent"></i>NZB URLs or Upload
-                                </span>
-                                <span class="text-sm opacity-70">Paste NZB URLs (one per line) or select multiple .nzb files</span>
-                            </label>
-                            <textarea type="text"
-                                      class="textarea h-24 font-mono text-sm mb-2"
-                                      id="nzbURL"
-                                      name="nzbURL"
-                                      placeholder="Paste your NZB URLs here, one per line...&#10;https://example.com/file1.nzb&#10;https://example.com/file2.nzb"></textarea>
-                            <input type="file"
-                                   class="file-input w-full"
-                                   id="nzbFile"
-                                   name="nzb"
-                                   multiple
-                                   accept=".nzb">
-                        </div>
-                    </div>
-                </div>
-
-                <div class="divider">Download Settings</div>
-
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 space-y-4">
-                    <div>
-                        <label class="label" for="downloadAction">
-                            <span>Post Download Action</span>
-                        </label>
-                        <select class="select w-full" id="downloadAction" name="downloadAction">
-                            <option value="symlink" selected>Create Symlink</option>
-                            <option value="strm" selected>Create STRM Files</option>
-                            <option value="download">Download Files</option>
-                            <option value="none">No Action</option>
-                        </select>
-                        <span class="text-sm opacity-70">How to handle files after download completion</span>
-                    </div>
-
-                    <div>
-                        <label class="label" for="downloadFolder">
-                            <span>Download Folder</span>
-                        </label>
-                        <input type="text"
-                               class="input w-full"
-                               id="downloadFolder"
-                               name="downloadFolder"
-                               placeholder="/downloads/torrents">
-                        <span class="text-sm opacity-70">Leave empty to use default qBittorrent folder</span>
-                    </div>
-
-                    <div>
-                        <label class="label" for="arr">
-                            <span>Arr Category</span>
-                        </label>
-                        <input type="text"
-                               class="input w-full"
-                               id="arr"
-                               name="arr"
-                               placeholder="sonarr, radarr, etc.">
-                        <span class="text-sm opacity-70">Optional: Specify which Arr service should handle this</span>
-                    </div>
-
-                    {{ if .HasMultiDebrid }}
-                    <div>
-                        <label class="label" for="debrid">
-                            <span>Debrid Service</span>
-                        </label>
-                        <select class="select w-full" id="debrid" name="debrid">
-                            <option value="" selected>Auto(Try all available)</option>
-                            {{ range $index, $debrid := .Debrids }}
-                            <option value="{{ $debrid }}">
-                                {{ $debrid }}
-                            </option>
-                            {{ end }}
-                        </select>
-                        <span class="text-sm opacity-70">Choose which debrid service to use</span>
-                    </div>
-                    {{ end }}
-                </div>
-
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 space-y-4">
-                    <div>
-                        <label class="label cursor-pointer justify-start gap-3">
-                            <input type="checkbox" class="checkbox checkbox-primary" name="downloadUncached"
-                                   id="downloadUncached">
-                            <div>
-                                <span class="label-text font-medium">Download Uncached Content</span>
-                                <div class="label-text-alt">Allow downloading of content not cached by debrid service
-                                </div>
-                            </div>
-                        </label>
-                    </div>
-                    <div>
-                        <label class="label cursor-pointer justify-start gap-3">
-                            <input type="checkbox" class="checkbox checkbox-primary" name="skipMultiSeason"
-                                   id="skipMultiSeason">
-                            <div>
-                                <span class="label-text font-medium">Skip Multi-Season Checker</span>
-                                <div class="label-text-alt">Skip the multi-season episode checker for TV shows</div>
-                            </div>
-                        </label>
-                    </div>
-                    <div>
-                        <label class="label cursor-pointer justify-start gap-3">
-                            <input type="checkbox" class="checkbox checkbox-primary" name="rmTrackerUrls"
-                                   id="rmTrackerUrls" {{ if .AlwaysRmTrackerUrls }}checked disabled{{ end }}>
-                            <div>
-                                <span class="label-text font-medium">Remove Tracker</span>
-                                <div class="label-text-alt">Allows you to download private tracker torrents with lower
-                                    risk
-                                </div>
-                            </div>
-                        </label>
-                    </div>
-                </div>
-
-                <div>
-                    <button type="submit" class="btn btn-primary btn-lg" id="submitDownload">
-                        <i class="bi bi-cloud-upload mr-2"></i>Add to Download Queue
-                    </button>
-                </div>
-            </form>
-        </div>
-    </div>
-</div>
+    </fieldset>
+    <div id="addResult" tabindex="-1" class="work-note" role="status" hidden></div>
+</form>
 <script>
-    document.addEventListener('DOMContentLoaded', () => {
-        let downloadFolder = "{{ .DownloadFolder }}" || '';
-        window.downloadManager = new DownloadManager(downloadFolder);
-    });
+    document.addEventListener('DOMContentLoaded', () => { window.downloadManager = new DownloadManager(); });
 </script>
 {{ end }}

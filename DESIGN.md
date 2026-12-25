@@ -42,6 +42,16 @@ Organize rows around **Name**, **Source**, **State** and **Transfer**. Nest cate
 - Keep refreshes quiet. Preserve focus, expanded details and selection for entries still on the page. Distinguish first load, an empty queue, no matches and stale data.
 - Show exactly which entries a bulk action affects. Spell out the effect on local outputs, the library and provider copies before removal. Keep destructive actions separate from inspection.
 
+## Add download and Browse
+
+Use the shared patterns in `assets/css/workflows.css` for source switches, form fields, related actions, status labels and dialogs.
+
+- Keep the Torrent and Usenet drafts together. Show the count for each source and the combined batch before submission. Use the limits from the import handler. Keep provider settings specific to torrents and show any category override.
+- Make partial success recoverable. Keep only failed inputs after a complete, ordered response. If the outcome is uncertain, preserve the draft and direct the operator to check the queue.
+- Start Browse at All entries. The Library breadcrumb opens provider, protocol and custom folders. Preserve path, sorting, search and page in browser history. Clear selection on navigation.
+- Label whole-entry checks separately from individual file failures. A recheck targets the entry. Only show a file failure that matches the stored ownership and file evidence. Never infer health from a directory name.
+- Keep routine downloads one click away. Require a named review before deleting library entries and explain the effect on provider copies.
+
 ## Verification
 
 Check keyboard navigation, visible focus, reduced motion, both themes and widths down to 320 px. Include long names, mixed sources, slow responses, empty results and a non-root URL base. Use synthetic entries. Rebuild the checked-in assets with `npm run build`, run `npm test` and test the affected Go package before shipping.

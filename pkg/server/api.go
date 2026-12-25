@@ -616,21 +616,29 @@ func queueFileChecks(page []*storage.Entry, naming config.WebDavFolderNaming, lo
 			continue
 		}
 		health, err := lookup(storage.GetTorrentFolder(naming, entry))
-		if err != nil || health == nil || health.Cleared || health.Archived ||
-			health.OwnerInfoHash != entry.InfoHash || (health.Protocol != "" && health.Protocol != entry.Protocol) {
-			continue
+		if err == nil {
+			if check := storedCheck(health, entry.InfoHash, entry.Protocol); check != nil {
+				checks[entry.InfoHash] = *check
+			}
 		}
-		status := health.Status
-		if health.Dirty && status != storage.HealthRepairing {
-			status = storage.HealthStale
-		}
-		if status == storage.HealthHealthy && (health.LastCheckedAt.IsZero() ||
-			(!health.NextCheckDueAt.IsZero() && !health.NextCheckDueAt.After(time.Now()))) {
-			status = storage.HealthStale
-		}
-		checks[entry.InfoHash] = queueFileCheck{Status: status, LastCheckedAt: health.LastCheckedAt}
 	}
 	return checks
+}
+
+func storedCheck(health *storage.EntryHealth, owner string, protocol config.Protocol) *queueFileCheck {
+	if health == nil || health.Cleared || health.Archived || owner == "" ||
+		health.OwnerInfoHash != owner || (protocol != "" && health.Protocol != "" && health.Protocol != protocol) {
+		return nil
+	}
+	status := health.Status
+	if health.Dirty && status != storage.HealthRepairing {
+		status = storage.HealthStale
+	}
+	if status == storage.HealthHealthy && (health.LastCheckedAt.IsZero() ||
+		(!health.NextCheckDueAt.IsZero() && !health.NextCheckDueAt.After(time.Now()))) {
+		status = storage.HealthStale
+	}
+	return &queueFileCheck{Status: status, LastCheckedAt: health.LastCheckedAt}
 }
 
 // Keep page boundaries stable across refreshes when many entries have the

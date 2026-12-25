@@ -1,824 +1,355 @@
-// WebDAV-style File Browser with URL-based navigation
+// Directory paths live in the URL. Selection and open details belong to one page.
+const libraryGroups = new Map([
+    ['__all__', 'All entries'], ['__bad__', 'Flagged entries'], ['nzbs', 'Usenet'], ['torrents', 'Torrents']
+]);
+const checkLabels = new Map([
+    ['healthy', ['Last check passed', 'check-circle', 'good']],
+    ['broken', ['Broken', 'exclamation-circle', 'bad']],
+    ['repairing', ['Checking', 'hourglass-split', 'busy']],
+    ['stale', ['Recheck needed', 'clock-history', 'warn']],
+    ['unsupported', ['Unavailable', 'dash-circle', '']]
+]);
+
+function libraryNode(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+}
+
+function libraryButton(label, action, className = 'app-button') {
+    const button = libraryNode('button', className, label);
+    button.type = 'button';
+    button.addEventListener('click', action);
+    return button;
+}
+
+function libraryIcon(name) {
+    const icon = libraryNode('i', 'bi bi-' + name);
+    icon.setAttribute('aria-hidden', 'true');
+    return icon;
+}
+
 class FileBrowser {
     constructor() {
-        this.state = {
-            currentPath: '/',
-            currentPage: 1,
-            itemsPerPage: 20,
-            searchQuery: '',
-            sortBy: 'name',
-            sortOrder: 'asc',
-            entries: [],
-            total: 0,
-            totalPages: 0,
-            parentDir: null,
-            selectedEntry: null,
-            selectedEntries: new Set(),
-            selectedEntryData: new Map(),
-            health: new Map()
-        };
-
-        this.refs = {
-            breadcrumbNav: document.getElementById('breadcrumbNav'),
-            refreshBtn: document.getElementById('refreshBtn'),
-            searchInput: document.getElementById('searchInput'),
-            pageSizeSelect: document.getElementById('pageSizeSelect'),
-            sortHeaderButtons: document.querySelectorAll('[data-sort-key]'),
-            fileBrowserList: document.getElementById('fileBrowserList'),
-            paginationInfo: document.getElementById('paginationInfo'),
-            paginationControls: document.getElementById('paginationControls'),
-            emptyState: document.getElementById('emptyState'),
-
-            // Bulk actions
-            selectAllCheckbox: document.getElementById('selectAllCheckbox'),
-            bulkActionsBar: document.getElementById('bulkActionsBar'),
-            selectedCount: document.getElementById('selectedCount'),
-            bulkDownloadBtn: document.getElementById('bulkDownloadBtn'),
-            bulkDeleteBtn: document.getElementById('bulkDeleteBtn'),
-            clearSelectionBtn: document.getElementById('clearSelectionBtn'),
-
-            // Context menu
-            contextMenu: document.getElementById('contextMenu'),
-            contextDownload: document.getElementById('contextDownload'),
-            contextDelete: document.getElementById('contextDelete')
-        };
-
-        this.searchTimeout = null;
-        this.activeLoadController = null;
-        this.loadRequestSeq = 0;
-
-        this.init();
-    }
-
-    init() {
+        this.refs = Object.fromEntries(Array.from(document.querySelectorAll('.library [id]'), node => [node.id, node]));
+        this.selected = new Set();
+        this.entries = [];
+        this.checking = new Set();
         this.bindEvents();
         this.loadStateFromURL();
-        this.loadEntries();
     }
 
     bindEvents() {
-        // Refresh
-        this.refs.refreshBtn.addEventListener('click', () => this.refresh());
-
-        // Search with debounce
-        this.refs.searchInput.addEventListener('input', (e) => {
-            clearTimeout(this.searchTimeout);
-            this.searchTimeout = setTimeout(() => {
-                this.state.searchQuery = e.target.value;
-                this.state.currentPage = 1;
-                this.updateURL();
-                this.refresh();
-            }, 300);
+        const r = this.refs;
+        r.refreshBtn.addEventListener('click', () => this.change({search: r.searchInput.value}, true));
+        r.searchInput.addEventListener('input', () => {
+            clearTimeout(this.debounce);
+            clearTimeout(this.refreshTimer);
+            this.debounce = setTimeout(() => this.change({search: r.searchInput.value, page: 1}, true), 250);
         });
-
-        // Page size
-        this.refs.pageSizeSelect.addEventListener('change', (e) => {
-            this.state.itemsPerPage = parseInt(e.target.value);
-            this.state.currentPage = 1;
-            this.updateURL();
-            this.refresh();
+        r.pageSizeSelect.addEventListener('change', () => this.change({limit: Number(r.pageSizeSelect.value), page: 1}));
+        r.browseSort.addEventListener('change', () => this.change({sort_by: r.browseSort.value, page: 1}));
+        r.sortDirection.addEventListener('click', () => this.change({sort_order: this.state.sort_order === 'asc' ? 'desc' : 'asc', page: 1}));
+        r.prevPage.addEventListener('click', () => this.change({page: this.state.page - 1}));
+        r.nextPage.addEventListener('click', () => this.change({page: this.state.page + 1}));
+        r.selectAllCheckbox.addEventListener('change', () => this.selectAll(r.selectAllCheckbox.checked));
+        r.clearSelectionBtn.addEventListener('click', () => this.selectAll(false));
+        r.bulkDownloadBtn.addEventListener('click', () => {
+            for (const entry of this.selected) this.downloadLink(entry).click();
         });
-
-        // Sort headers
-        if (this.refs.sortHeaderButtons) {
-            this.refs.sortHeaderButtons.forEach(btn => {
-                btn.addEventListener('click', () => {
-                    this.handleSortHeaderClick(btn.dataset.sortKey);
-                });
-            });
-        }
-
-        // Select all checkbox
-        if (this.refs.selectAllCheckbox) {
-            this.refs.selectAllCheckbox.addEventListener('change', (e) => {
-                this.handleSelectAll(e.target.checked);
-            });
-        }
-
-        // Bulk action buttons
-        if (this.refs.bulkDownloadBtn) {
-            this.refs.bulkDownloadBtn.addEventListener('click', () => this.bulkDownload());
-        }
-        if (this.refs.bulkDeleteBtn) {
-            this.refs.bulkDeleteBtn.addEventListener('click', () => this.bulkDelete());
-        }
-        if (this.refs.clearSelectionBtn) {
-            this.refs.clearSelectionBtn.addEventListener('click', () => this.clearSelection());
-        }
-
-        // Hide context menu on click outside
-        document.addEventListener('click', (e) => {
-            if (!this.refs.contextMenu.contains(e.target)) {
-                this.hideContextMenu();
-            }
-        });
-
-        // Prevent default context menu
-        document.addEventListener('contextmenu', (e) => {
-            const row = e.target.closest('tr[data-entry]');
-            if (row) {
-                e.preventDefault();
-            }
-        });
-
-        // Handle browser back/forward
-        window.addEventListener('popstate', () => {
-            this.loadStateFromURL();
-            this.refresh();
-        });
-
-        this.refs.paginationControls.addEventListener('click', (e) => {
-            const button = e.target.closest('[data-page]');
-            if (!button || button.disabled) return;
-            this.goToPage(Number.parseInt(button.dataset.page, 10));
-        });
+        r.bulkDeleteBtn.addEventListener('click', () => this.reviewRemoval([...this.selected]));
+        r.cancelBrowseRemoval.addEventListener('click', () => r.browseRemoval.close());
+        r.confirmBrowseRemoval.addEventListener('click', () => this.remove());
+        window.addEventListener('popstate', () => this.loadStateFromURL());
     }
 
     loadStateFromURL() {
-        const params = new URLSearchParams(window.location.search);
-
-        // Load path from URL
-        this.state.currentPath = params.get('path') || '/';
-
-        // Load page from URL
-        const page = parseInt(params.get('page'));
-        this.state.currentPage = page > 0 ? page : 1;
-
-        // Load search from URL
-        this.state.searchQuery = params.get('search') || '';
-        if (this.refs.searchInput) {
-            this.refs.searchInput.value = this.state.searchQuery;
-        }
-
-        // Load page size from URL
-        const limit = parseInt(params.get('limit'));
-        this.state.itemsPerPage = limit > 0 ? limit : 20;
-        if (this.refs.pageSizeSelect) {
-            this.refs.pageSizeSelect.value = this.state.itemsPerPage.toString();
-        }
-
-        // Load sorting from URL
-        const sortBy = params.get('sort_by');
-        this.state.sortBy = this.isValidSortBy(sortBy) ? sortBy : 'name';
-
-        const sortOrder = params.get('sort_order');
-        this.state.sortOrder = sortOrder === 'desc' ? 'desc' : 'asc';
-        this.updateSortHeaderIndicators();
-    }
-
-    updateURL() {
-        const params = new URLSearchParams();
-
-        // Always include path
-        if (this.state.currentPath !== '/') {
-            params.set('path', this.state.currentPath);
-        }
-
-        // Include page if not 1
-        if (this.state.currentPage > 1) {
-            params.set('page', this.state.currentPage);
-        }
-
-        // Include search if present
-        if (this.state.searchQuery) {
-            params.set('search', this.state.searchQuery);
-        }
-
-        // Include limit if not default
-        if (this.state.itemsPerPage !== 20) {
-            params.set('limit', this.state.itemsPerPage);
-        }
-
-        // Include sort params if not defaults
-        if (this.state.sortBy !== 'name') {
-            params.set('sort_by', this.state.sortBy);
-        }
-        if (this.state.sortOrder !== 'asc') {
-            params.set('sort_order', this.state.sortOrder);
-        }
-
-        const newURL = `${window.location.pathname}${params.toString() ? '?' + params.toString() : ''}`;
-        window.history.pushState({}, '', newURL);
-    }
-
-    navigate(path) {
-        this.state.currentPath = path;
-        this.state.currentPage = 1;
-        this.updateURL();
-        this.loadEntries();
-    }
-
-    refresh() {
-        this.loadEntries();
-    }
-
-    async loadEntries() {
-        const requestId = ++this.loadRequestSeq;
-        if (this.activeLoadController) {
-            this.activeLoadController.abort();
-        }
-        this.activeLoadController = new AbortController();
-
-        try {
-            // Build API URL based on path depth
-            const pathParts = this.state.currentPath.split('/').filter(p => p);
-            let apiUrl = `${window.urlBase}api/browse`;
-
-            if (pathParts.length === 0) {
-                apiUrl += '/';
-            } else if (pathParts.length === 1) {
-                apiUrl += `/${encodeURIComponent(pathParts[0])}`;
-            } else if (pathParts.length === 2) {
-                apiUrl += `/${encodeURIComponent(pathParts[0])}/${encodeURIComponent(pathParts[1])}`;
-            } else if (pathParts.length === 3) {
-                apiUrl += `/${encodeURIComponent(pathParts[0])}/${encodeURIComponent(pathParts[1])}/${encodeURIComponent(pathParts[2])}`;
-            }
-
-            // Add query params
-            const params = new URLSearchParams({
-                page: this.state.currentPage,
-                limit: this.state.itemsPerPage,
-                sort_by: this.state.sortBy,
-                sort_order: this.state.sortOrder
-            });
-
-            if (this.state.searchQuery) {
-                params.set('search', this.state.searchQuery);
-            }
-
-            const response = await fetch(`${apiUrl}?${params}`, {signal: this.activeLoadController.signal});
-            if (!response.ok) throw new Error('Failed to load directory');
-
-            const data = await response.json();
-            if (requestId !== this.loadRequestSeq) {
-                return;
-            }
-            this.state.entries = data.entries || [];
-            this.state.total = data.total || 0;
-            this.state.totalPages = data.total_pages || 0;
-            this.state.parentDir = data.parent_dir;
-
-            this.updateBreadcrumbs();
-            this.renderEntries();
-            this.renderPagination();
-            this.loadHealthForEntries();
-        } catch (error) {
-            if (error.name === 'AbortError') {
-                return;
-            }
-            console.error('Error loading entries:', error);
-            window.createToast('Failed to load directory', 'error');
-        }
-    }
-
-    async loadHealthForEntries() {
-        const names = Array.from(new Set(this.state.entries
-            .filter((e) => e && e.name)
-            .map((e) => e.name)));
-        if (names.length === 0) return;
-        const results = await Promise.all(names.map(async (name) => {
-            try {
-                const res = await fetch(`${window.urlBase}api/repair/health/${encodeURIComponent(name)}`);
-                if (!res.ok) return [name, null];
-                const state = await res.json();
-                return [name, state];
-            } catch {
-                return [name, null];
-            }
-        }));
-        for (const [name, state] of results) {
-            if (state) this.state.health.set(name, state);
-        }
-        this.refreshHealthBadges();
-    }
-
-    refreshHealthBadges() {
-        document.querySelectorAll('[data-health-cell]').forEach((cell) => {
-            const name = cell.getAttribute('data-health-cell');
-            this.renderHealthBadge(cell, this.state.health.get(name));
-        });
-    }
-
-    renderHealthBadge(container, state) {
-        const colors = {
-            healthy: 'badge-success',
-            broken: 'badge-error',
-            repairing: 'badge-info',
-            stale: 'badge-warning',
-            unsupported: 'badge-ghost',
-            unknown: 'badge-ghost',
+        const params = new URLSearchParams(location.search);
+        const sort = params.get('sort_by');
+        const limit = Number(params.get('limit'));
+        const page = Number(params.get('page'));
+        this.state = {
+            path: params.get('path') || '/__all__',
+            page: Number.isSafeInteger(page) && page > 0 ? page : 1,
+            limit: [20, 50, 100].includes(limit) ? limit : 20,
+            sort_by: ['name', 'size', 'mod_time', 'active_debrid'].includes(sort) ? sort : 'name',
+            sort_order: params.get('sort_order') === 'desc' ? 'desc' : 'asc',
+            search: params.get('search') || ''
         };
-        const status = state?.status || 'unknown';
-        const tooltip = state?.last_checked_at
-            ? `last checked ${new Date(state.last_checked_at).toLocaleString()}`
-            : 'never checked';
-        const badge = document.createElement('span');
-        badge.className = `badge ${colors[status] || 'badge-ghost'} badge-sm`;
-        badge.title = tooltip;
-        badge.textContent = status;
-        container.replaceChildren(badge);
+        this.load();
     }
 
-    async recheckEntry(name) {
+    change(values, replace = false) {
+        Object.assign(this.state, values);
+        const url = new URL(location.href);
+        url.search = new URLSearchParams(this.state);
+        history[replace ? 'replaceState' : 'pushState']({}, '', url);
+        this.load();
+    }
+
+    directory(path, text, className) {
+        const a = libraryNode('a', className, text);
+        a.href = window.urlBase + 'browse?' + new URLSearchParams({path});
+        a.addEventListener('click', e => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            this.change({path, search: '', page: 1});
+        });
+        return a;
+    }
+
+    toolbar() {
+        const r = this.refs;
+        const state = this.state;
+        r.pageSizeSelect.value = state.limit;
+        r.searchInput.value = state.search;
+        r.browseSort.value = state.sort_by;
+        const ascending = state.sort_order === 'asc';
+        r.sortDirection.setAttribute('aria-label', ascending ? 'Sort descending' : 'Sort ascending');
+        r.sortDirection.title = r.sortDirection.getAttribute('aria-label');
+        r.sortDirection.replaceChildren(libraryIcon(ascending ? 'sort-up' : 'sort-down'));
+        r.breadcrumbNav.replaceChildren(this.directory('/', 'Library'));
+        this.parts = state.path.split('/').filter(Boolean);
+        this.parts.forEach((part, i) => {
+            const path = '/' + this.parts.slice(0, i + 1).join('/');
+            r.breadcrumbNav.append(libraryIcon('chevron-right'), this.directory(path, i ? part : libraryGroups.get(part) || part));
+        });
+        r.breadcrumbNav.lastChild.setAttribute('aria-current', 'page');
+    }
+
+    async load() {
+        clearTimeout(this.debounce);
+        clearTimeout(this.refreshTimer);
+        this.controller?.abort();
+        const {signal} = this.controller = new AbortController();
+        const r = this.refs;
+        this.toolbar();
+        this.entries = [];
+        this.selected.clear();
+        this.updateSelection();
+        r.browseRemoval.close();
+        r.fileBrowserList.replaceChildren();
+        r.paginationInfo.textContent = r.pageNumber.textContent = '';
+        r.prevPage.disabled = r.nextPage.disabled = true;
+        r.emptyState.hidden = false;
+        r.emptyState.textContent = 'Loading folder…';
         try {
-            window.createToast?.(`Rechecking ${name}…`, 'info');
-            const url = `${window.urlBase}api/repair/health/${encodeURIComponent(name)}/check`;
+            if (this.parts.length > 3 || this.parts.some(p => p === '.' || p === '..')) throw new Error('Invalid library path');
+            const {path, ...params} = this.state;
+            const endpoint = window.urlBase + 'api/browse/' + this.parts.map(encodeURIComponent).join('/');
+            const response = await fetch(endpoint + '?' + new URLSearchParams({...params, include_health: 1}), {signal});
+            if (!response.ok) throw new Error('Could not open this folder.');
+            const data = await response.json();
+            if (signal.aborted) return;
+            const last = Math.max(1, data.total_pages);
+            if (params.page > last) return this.change({page: last}, true);
+            this.entries = data.entries || [];
+            this.render(data.total, last);
+            if (this.entries.some(e => e.check?.status === 'repairing')) {
+                this.refreshTimer = setTimeout(() => {
+                    if (!this.selected.size && !r.browseRemoval.open && !r.fileBrowserList.contains(document.activeElement)
+                        && r.searchInput.value === this.state.search && !document.hidden && !this.removing) this.load();
+                }, 4000);
+            }
+        } catch (err) {
+            if (signal.aborted) return;
+            r.emptyState.replaceChildren('Could not open this folder. ', libraryButton('Try again', () => this.load(), 'work-link'),
+                ' · ', this.directory('/', 'Back to library', 'work-link'));
+        }
+    }
+
+    render(total, last) {
+        const r = this.refs;
+        const {page, limit, search} = this.state;
+        r.emptyState.hidden = this.entries.length > 0;
+        if (!this.entries.length) {
+            if (search) r.emptyState.replaceChildren('No matching items. ', libraryButton('Clear search', () => this.change({page: 1, search: ''}), 'work-link'));
+            else r.emptyState.textContent = 'This folder is empty.';
+        }
+        r.fileBrowserList.replaceChildren(...this.entries.map((entry, i) => this.row(entry, i)));
+        const start = (page - 1) * limit;
+        r.paginationInfo.textContent = total ? `${start + 1}–${start + this.entries.length} of ${total}` : '0 items';
+        r.pageNumber.textContent = `${page} / ${last}`;
+        r.prevPage.disabled = page <= 1;
+        r.nextPage.disabled = page >= last;
+        this.updateSelection();
+    }
+
+    downloadLink(entry) {
+        const link = libraryNode('a', 'app-button', 'Download');
+        const folder = this.parts.at(-1);
+        link.href = window.urlBase + 'api/browse/download/' + encodeURIComponent(folder) + '/' + encodeURIComponent(entry.name);
+        link.download = entry.name;
+        return link;
+    }
+
+    row(entry, index) {
+        const root = !this.parts.length;
+        const name = root ? libraryGroups.get(entry.name) || entry.name : entry.name;
+        const item = libraryNode('article');
+        const line = libraryNode('div', 'work-row browse-row');
+        const group = libraryNode('div', 'browse-name');
+        const text = libraryNode('div');
+        if (!root && (entry.can_delete || !entry.is_dir)) {
+            const select = libraryNode('input');
+            select.type = 'checkbox';
+            select.setAttribute('aria-label', 'Select ' + name);
+            select.addEventListener('change', () => {
+                if (select.checked) this.selected.add(entry);
+                else this.selected.delete(entry);
+                this.updateSelection();
+            });
+            group.append(select);
+        }
+        group.append(libraryIcon(entry.is_dir ? 'folder2' : 'file-earmark'), text);
+        const title = entry.is_dir ? this.directory(entry.path, name) : libraryNode('span', '', name);
+        const source = entry.protocol === 'nzb' ? 'Usenet' : entry.active_debrid || (entry.protocol === 'torrent' ? 'Torrent' : '');
+        const info = root ? entry.name : [this.size(entry.size), source, entry.mod_time].filter(Boolean).join(' · ');
+        text.append(title, libraryNode('p', 'work-muted', info));
+        line.append(group);
+        item.append(line);
+        if (root) {
+            if (entry.is_dir) line.append(this.directory(entry.path, 'Open', 'work-link'));
+            return item;
+        }
+        const parent = entry.is_dir ? entry.name : this.parts.at(-1);
+        const check = entry.check;
+        const status = this.checking.has(parent) ? 'repairing' : check?.status;
+        const [label, icon, tone] = checkLabels.get(status) || ['Not checked', 'question-circle', ''];
+        const badge = libraryNode('span', 'work-tag');
+        badge.dataset.tone = tone;
+        const fileLabel = check?.failed_file ? 'File failed' : status === 'broken' ? 'Entry broken' :
+            status === 'healthy' ? 'Entry passed' : label;
+        badge.append(libraryIcon(icon), document.createTextNode(entry.is_dir ? label : fileLabel));
+        const details = libraryNode('div', 'work-details work-stack');
+        details.id = 'library-details-' + index;
+        details.hidden = entry.path !== this.expanded;
+        const toggle = libraryButton('Details', () => {
+            if (!details.hidden) {
+                details.hidden = true;
+                this.expanded = null;
+            } else {
+                for (const other of this.refs.fileBrowserList.querySelectorAll('[aria-expanded=true]')) {
+                    other.setAttribute('aria-expanded', 'false');
+                    document.getElementById(other.getAttribute('aria-controls')).hidden = true;
+                }
+                details.hidden = false;
+                this.expanded = entry.path;
+            }
+            toggle.setAttribute('aria-expanded', String(!details.hidden));
+        }, 'work-link');
+        toggle.setAttribute('aria-controls', details.id);
+        toggle.setAttribute('aria-expanded', String(!details.hidden));
+        toggle.setAttribute('aria-label', 'Details for ' + name);
+        item.addEventListener('contextmenu', event => {
+            if (event.target.closest('a, button, input')) return;
+            event.preventDefault();
+            if (details.hidden) toggle.click();
+            toggle.focus();
+        });
+        const actions = libraryNode('div', 'app-actions');
+        if (!entry.is_dir) actions.append(this.downloadLink(entry));
+        actions.append(toggle);
+        line.append(badge, actions);
+        const summary = {
+            broken: `${check?.broken || 0} of ${check?.files || 0} files failed the last entry check.`,
+            stale: 'The stored result is out of date. Recheck this entry.',
+            repairing: 'The entry check is in progress.',
+            unsupported: 'This entry does not support read checks.',
+            healthy: 'The last entry check passed.'
+        }[status] || 'No verified check for this entry.';
+        const time = new Date(check?.last_checked_at);
+        details.append(libraryNode('p', '', summary + (time.getFullYear() > 1 ? ' Checked ' + time.toLocaleString() + '.' : '')));
+        if (!entry.is_dir) details.append(libraryNode('p', 'work-muted', 'Entry · ' + parent));
+        const tools = libraryNode('div', 'app-actions');
+        const button = libraryButton('Recheck entry', () => this.recheck(parent, button));
+        button.disabled = status === 'repairing';
+        tools.append(button);
+        if (status === 'broken' || status === 'stale') {
+            const review = libraryNode('a', 'app-button app-primary', 'Review in Repair');
+            review.href = window.urlBase + 'repair#' + new URLSearchParams({entry: check.entry || parent});
+            tools.append(review);
+        }
+        if (entry.can_delete) tools.append(libraryButton('Delete entry', () => this.reviewRemoval([entry]), 'app-button work-danger'));
+        details.append(tools);
+        item.append(details);
+        return item;
+    }
+
+    size(bytes) {
+        if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+        const i = Math.min(5, Math.floor(Math.log(bytes) / Math.log(1024)));
+        return (bytes / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][i];
+    }
+
+    selectAll(checked) {
+        for (const input of this.refs.fileBrowserList.querySelectorAll('input[type=checkbox]')) {
+            if (input.checked !== checked) input.click();
+        }
+    }
+
+    updateSelection() {
+        const r = this.refs;
+        const eligible = this.parts.length ? this.entries.filter(e => e.can_delete || !e.is_dir) : [];
+        const n = this.selected.size;
+        r.selectAllCheckbox.disabled = !eligible.length;
+        r.selectAllCheckbox.checked = !!n && n === eligible.length;
+        r.selectAllCheckbox.indeterminate = !!n && n < eligible.length;
+        r.selectAllCheckbox.parentElement.hidden = !eligible.length;
+        r.selectionLabel.textContent = n ? `${n} selected` : 'Select page';
+        r.bulkActionsBar.hidden = !n;
+        r.browseScope.hidden = !!n;
+        r.browseScope.textContent = !this.parts.length ? 'Library folders' :
+            this.parts.length === 1 ? 'Entry health' : 'Checks apply to the whole entry unless a file failed';
+        r.bulkDownloadBtn.hidden = !n || [...this.selected].some(e => e.is_dir);
+        r.bulkDeleteBtn.hidden = !n || [...this.selected].some(e => !e.can_delete);
+    }
+
+    async recheck(name, button) {
+        if (this.checking.has(name)) return;
+        this.checking.add(name);
+        button.disabled = true;
+        try {
+            const url = window.urlBase + 'api/repair/health/' + encodeURIComponent(name) + '/check';
             const res = await fetch(url, {method: 'POST'});
-            if (!res.ok) {
-                const txt = await res.text();
-                throw new Error(txt || `HTTP ${res.status}`);
-            }
-            const state = await res.json();
-            this.state.health.set(name, state);
-            this.refreshHealthBadges();
-            window.createToast?.(`Health: ${state.status}`, state.status === 'broken' ? 'warning' : 'success');
-        } catch (e) {
-            console.error('Recheck failed', e);
-            window.createToast?.(`Recheck failed: ${e.message}`, 'error');
+            if (!res.ok) throw new Error();
+            window.createToast('Entry check started. Refresh to see the latest result.', 'info');
+            if (button.isConnected && !this.selected.size && !this.refs.browseRemoval.open) this.load();
+        } catch {
+            window.createToast('Could not start the entry check. Review Repair for details.', 'error');
+        } finally {
+            this.checking.delete(name);
+            button.disabled = false;
         }
     }
 
-    updateBreadcrumbs() {
-        const parts = this.state.currentPath.split('/').filter(p => p);
-		this.refs.breadcrumbNav.replaceChildren();
-
-		const appendBreadcrumb = (path, label, home = false) => {
-			const item = document.createElement('li');
-			const link = document.createElement('a');
-			link.href = path === '/'
-				? `${window.urlBase}browse`
-				: `${window.urlBase}browse?${new URLSearchParams({path})}`;
-			link.dataset.path = path;
-			if (home) {
-				const icon = document.createElement('i');
-				icon.className = 'bi bi-house-door';
-				link.append(icon, document.createTextNode(' Home'));
-			} else {
-				link.textContent = label;
-			}
-			link.addEventListener('click', (e) => {
-				e.preventDefault();
-				this.navigate(path);
-			});
-			item.appendChild(link);
-			this.refs.breadcrumbNav.appendChild(item);
-		};
-
-		appendBreadcrumb('/', 'Home', true);
-        let currentPath = '';
-        parts.forEach(part => {
-            currentPath += '/' + part;
-			let displayName = part;
-			try {
-				displayName = decodeURIComponent(part);
-			} catch (_) {
-				// Keep malformed path fragments printable instead of aborting the UI.
-			}
-			appendBreadcrumb(currentPath, displayName);
-        });
+    reviewRemoval(entries) {
+        if (this.removing || !entries.length || entries.some(e => !e.can_delete || !e.info_hash || !this.entries.includes(e))) return;
+        this.targets = entries;
+        this.refs.browseTargets.replaceChildren(...entries.map(e => libraryNode('li', '', e.name)));
+        this.refs.browseRemoval.showModal();
     }
 
-    renderEntries() {
-        if (this.state.entries.length === 0) {
-            this.refs.fileBrowserList.innerHTML = '';
-            this.refs.emptyState.classList.remove('hidden');
-            this.refs.paginationInfo.textContent = 'No items found';
-            return;
-        }
-
-        this.refs.emptyState.classList.add('hidden');
-
-        this.refs.fileBrowserList.replaceChildren();
-        this.state.entries.forEach(entry => {
-            const entryId = entry.info_hash || entry.path;
-            const isChecked = this.state.selectedEntries.has(entryId);
-			const row = document.createElement('tr');
-			row.className = 'group hover:bg-base-200 transition-colors';
-			row.dataset.entryId = String(entryId || '');
-			row.addEventListener('contextmenu', (event) => this.showContextMenu(event, entry));
-
-			const selectionCell = document.createElement('td');
-			selectionCell.addEventListener('click', (event) => event.stopPropagation());
-			const selectionLabel = document.createElement('label');
-			selectionLabel.className = 'cursor-pointer';
-			const checkbox = document.createElement('input');
-			checkbox.type = 'checkbox';
-			checkbox.className = 'checkbox checkbox-sm checkbox-primary entry-checkbox';
-			checkbox.dataset.entryId = String(entryId || '');
-			checkbox.checked = isChecked;
-			checkbox.addEventListener('change', () => this.handleEntrySelect(entryId, checkbox.checked, entry));
-			selectionLabel.appendChild(checkbox);
-			selectionCell.appendChild(selectionLabel);
-
-			const iconCell = document.createElement('td');
-			const icon = document.createElement('i');
-			icon.className = entry.is_dir
-				? 'bi bi-folder-fill text-warning text-lg transition-colors group-hover:text-warning-content'
-				: 'bi bi-file-earmark text-info transition-colors group-hover:text-info-content';
-			iconCell.appendChild(icon);
-
-			const nameCell = document.createElement('td');
-			nameCell.className = 'cursor-pointer hover:text-primary transition-colors';
-			nameCell.addEventListener('click', () => this.handleEntryClick(entry.path, entry.is_dir, entry.name));
-			const name = document.createElement('span');
-			name.className = 'font-medium';
-			name.textContent = entry.name || '';
-			nameCell.appendChild(name);
-
-			const sizeCell = document.createElement('td');
-			sizeCell.textContent = entry.size <= 0 ? '-' : this.formatSize(entry.size);
-			const modifiedCell = document.createElement('td');
-			modifiedCell.className = 'text-xs text-base-content/70';
-			modifiedCell.textContent = entry.mod_time || '-';
-			const providerCell = document.createElement('td');
-			providerCell.textContent = entry.active_debrid || '-';
-
-			const healthCell = document.createElement('td');
-			healthCell.dataset.healthCell = entry.name || '';
-			this.renderHealthBadge(healthCell, this.state.health.get(entry.name));
-
-			const actionsCell = document.createElement('td');
-			actionsCell.addEventListener('click', (event) => event.stopPropagation());
-			actionsCell.appendChild(this.createEntryActions(entry));
-
-			row.append(selectionCell, iconCell, nameCell, sizeCell, modifiedCell, providerCell, healthCell, actionsCell);
-			this.refs.fileBrowserList.appendChild(row);
-		});
-
-        this.updateSelectionUI();
-    }
-
-	createEntryActions(entry) {
-		const dropdown = document.createElement('div');
-		dropdown.className = 'dropdown dropdown-end';
-		const trigger = document.createElement('button');
-		trigger.type = 'button';
-		trigger.className = 'btn btn-ghost btn-xs';
-		trigger.setAttribute('aria-label', `Actions for ${entry.name || 'entry'}`);
-		const triggerIcon = document.createElement('i');
-		triggerIcon.className = 'bi bi-three-dots-vertical';
-		trigger.appendChild(triggerIcon);
-
-		const menu = document.createElement('ul');
-		menu.className = 'dropdown-content menu p-2 shadow bg-base-200 rounded-box w-52 z-50';
-		menu.tabIndex = 0;
-		const appendAction = (label, iconClass, action, className = '') => {
-			const item = document.createElement('li');
-			const link = document.createElement('button');
-			link.type = 'button';
-			link.className = className;
-			const icon = document.createElement('i');
-			icon.className = iconClass;
-			link.append(icon, document.createTextNode(` ${label}`));
-			link.addEventListener('click', action);
-			item.appendChild(link);
-			menu.appendChild(item);
-		};
-
-		if (!entry.is_dir) {
-			appendAction('Download', 'bi bi-download', () => this.downloadFile(entry.path, entry.name));
-		}
-		appendAction('Recheck health', 'bi bi-search-heart', () => this.recheckEntry(entry.name));
-		if (entry.can_delete) {
-			appendAction('Delete', 'bi bi-trash', () => this.deleteTorrent(entry.info_hash, entry.name), 'text-error');
-		}
-		dropdown.append(trigger, menu);
-		return dropdown;
-	}
-
-    renderPagination() {
-        const start = (this.state.currentPage - 1) * this.state.itemsPerPage + 1;
-        const end = Math.min(start + this.state.itemsPerPage - 1, this.state.total);
-
-        this.refs.paginationInfo.textContent = this.state.total > 0
-            ? `Showing ${start}-${end} of ${this.state.total} items`
-            : 'No items';
-
-        if (this.state.totalPages <= 1) {
-            this.refs.paginationControls.innerHTML = '';
-            return;
-        }
-
-		this.refs.paginationControls.replaceChildren();
-		const appendPageButton = (page, label, options = {}) => {
-			const button = document.createElement('button');
-			button.type = 'button';
-			button.className = `join-item btn btn-sm${options.active ? ' btn-active' : ''}${options.disabled ? ' btn-disabled' : ''}`;
-			button.disabled = Boolean(options.disabled);
-			if (!options.disabled) button.dataset.page = String(page);
-			if (options.icon) {
-				const icon = document.createElement('i');
-				icon.className = options.icon;
-				button.appendChild(icon);
-			} else {
-				button.textContent = label;
-			}
-			this.refs.paginationControls.appendChild(button);
-		};
-
-		appendPageButton(this.state.currentPage - 1, '', {
-			disabled: this.state.currentPage === 1,
-			icon: 'bi bi-chevron-left'
-		});
-
-        // Smart pagination: show first, last, current, and nearby pages
-        for (let i = 1; i <= this.state.totalPages; i++) {
-            if (i === 1 || i === this.state.totalPages ||
-                (i >= this.state.currentPage - 2 && i <= this.state.currentPage + 2)) {
-				appendPageButton(i, String(i), {active: i === this.state.currentPage});
-            } else if (i === this.state.currentPage - 3 || i === this.state.currentPage + 3) {
-				appendPageButton(0, '...', {disabled: true});
-            }
-        }
-
-		appendPageButton(this.state.currentPage + 1, '', {
-			disabled: this.state.currentPage === this.state.totalPages,
-			icon: 'bi bi-chevron-right'
-		});
-    }
-
-    goToPage(page) {
-        if (!Number.isInteger(page) || page < 1 || page > this.state.totalPages) return;
-        this.state.currentPage = page;
-        this.updateURL();
-        this.refresh();
-    }
-
-    isValidSortBy(sortBy) {
-        return ['name', 'size', 'mod_time', 'active_debrid'].includes(sortBy);
-    }
-
-    handleSortHeaderClick(sortBy) {
-        if (!this.isValidSortBy(sortBy)) {
-            return;
-        }
-
-        if (this.state.sortBy === sortBy) {
-            this.state.sortOrder = this.state.sortOrder === 'asc' ? 'desc' : 'asc';
-        } else {
-            this.state.sortBy = sortBy;
-            // Fresh column defaults: text asc, numeric/time desc.
-            this.state.sortOrder = (sortBy === 'size' || sortBy === 'mod_time') ? 'desc' : 'asc';
-        }
-
-        this.state.currentPage = 1;
-        this.updateSortHeaderIndicators();
-        this.updateURL();
-        this.refresh();
-    }
-
-    updateSortHeaderIndicators() {
-        const sortKeys = ['name', 'size', 'mod_time', 'active_debrid'];
-        sortKeys.forEach(key => {
-            const indicator = document.getElementById(`sortIndicator-${key}`);
-            if (!indicator) return;
-
-            if (this.state.sortBy === key) {
-                indicator.className = this.state.sortOrder === 'asc' ? 'bi bi-sort-up text-xs' : 'bi bi-sort-down text-xs';
-            } else {
-                indicator.className = 'bi bi-arrow-down-up text-xs';
-            }
-        });
-    }
-
-    handleEntryClick(path, isDir, name) {
-        if (isDir) {
-            this.navigate(path);
-        } else {
-            this.downloadFile(path, name);
-        }
-    }
-
-    showContextMenu(event, entry) {
-        event.preventDefault();
-        event.stopPropagation();
-
-        // Position context menu
-        this.refs.contextMenu.style.left = event.pageX + 'px';
-        this.refs.contextMenu.style.top = event.pageY + 'px';
-        this.refs.contextMenu.classList.remove('hidden');
-
-        // Show/hide appropriate menu items
-        if (!entry.is_dir) {
-            this.refs.contextDownload.classList.remove('hidden');
-            this.refs.contextDownload.onclick = () => this.downloadFile(entry.path, entry.name);
-        } else {
-            this.refs.contextDownload.classList.add('hidden');
-        }
-
-        if (entry.can_delete) {
-            this.refs.contextDelete.classList.remove('hidden');
-            this.refs.contextDelete.onclick = () => this.deleteTorrent(entry.info_hash, entry.name);
-        } else {
-            this.refs.contextDelete.classList.add('hidden');
-        }
-
-        this.state.selectedEntry = entry;
-    }
-
-    hideContextMenu() {
-        this.refs.contextMenu.classList.add('hidden');
-    }
-
-    downloadFile(path, fileName) {
-        this.hideContextMenu();
-
-        // Extract torrent and file names from path
-        const pathParts = path.split('/').filter(p => p);
-        if (pathParts.length < 3) return;
-
-        const torrentName = pathParts[pathParts.length - 2];
-        const file = pathParts[pathParts.length - 1];
-
-        const downloadUrl = `${window.urlBase}api/browse/download/${encodeURIComponent(torrentName)}/${encodeURIComponent(file)}`;
-        window.open(downloadUrl, '_blank');
-    }
-
-    async deleteTorrent(infoHash, name) {
-        this.hideContextMenu();
-
-        if (!confirm(`Delete "${name}"?\n\nThis will remove the item from the system.`)) {
-            return;
-        }
-
+    async remove() {
+        const dialog = this.refs.browseRemoval;
+        if (this.removing || !dialog.open || !this.targets?.length) return;
+        const ids = this.targets.map(e => e.info_hash);
+        this.removing = true;
+        dialog.close();
         try {
-			const response = await fetch(`${window.urlBase}api/browse/torrents/${encodeURIComponent(infoHash)}`, {
-                method: 'DELETE'
+            const response = await fetch(window.urlBase + 'api/browse/torrents/batch', {
+                method: 'DELETE', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids})
             });
-
-            if (!response.ok) throw new Error('Failed to delete entry');
-
-            window.createToast('Item deleted successfully', 'success');
-            this.refresh();
-        } catch (error) {
-            console.error('Error deleting item:', error);
-            window.createToast('Failed to delete item', 'error');
-        }
-    }
-
-    // Utility methods
-    formatSize(bytes) {
-        if (!bytes || bytes === 0) return '0 B';
-        const k = 1024;
-        const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-    }
-
-    escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    }
-
-    escapeAttr(text) {
-        if (typeof text !== 'string') {
-            text = JSON.stringify(text);
-        }
-        return text.replace(/'/g, '&#39;').replace(/"/g, '&quot;');
-    }
-
-    escapeJs(text) {
-        if (typeof text !== 'string') {
-            text = String(text);
-        }
-        return text.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
-    }
-
-    // Multi-select methods
-    handleEntrySelect(entryId, checked, entry) {
-        if (checked) {
-            this.state.selectedEntries.add(entryId);
-            if (entry) {
-                this.state.selectedEntryData.set(entryId, entry);
-            }
-        } else {
-            this.state.selectedEntries.delete(entryId);
-            this.state.selectedEntryData.delete(entryId);
-        }
-        this.updateSelectionUI();
-    }
-
-    handleSelectAll(checked) {
-        if (checked) {
-            this.state.entries.forEach(entry => {
-                const entryId = entry.info_hash || entry.path;
-                this.state.selectedEntries.add(entryId);
-                this.state.selectedEntryData.set(entryId, entry);
-            });
-        } else {
-            this.state.entries.forEach(entry => {
-                const entryId = entry.info_hash || entry.path;
-                this.state.selectedEntries.delete(entryId);
-                this.state.selectedEntryData.delete(entryId);
-            });
-        }
-
-        // Update all checkboxes
-        document.querySelectorAll('.entry-checkbox').forEach(checkbox => {
-            checkbox.checked = checked;
-        });
-
-        this.updateSelectionUI();
-    }
-
-    updateSelectionUI() {
-        const selectedCount = this.state.selectedEntries.size;
-
-        // Update count
-        if (this.refs.selectedCount) {
-            this.refs.selectedCount.textContent = selectedCount;
-        }
-
-        // Show/hide bulk actions bar
-        if (this.refs.bulkActionsBar) {
-            if (selectedCount > 0) {
-                this.refs.bulkActionsBar.classList.remove('hidden');
-            } else {
-                this.refs.bulkActionsBar.classList.add('hidden');
-            }
-        }
-
-        // Update select all checkbox state
-        if (this.refs.selectAllCheckbox) {
-            const allSelected = this.state.entries.length > 0 &&
-                this.state.entries.every(entry => {
-                    const entryId = entry.info_hash || entry.path;
-                    return this.state.selectedEntries.has(entryId);
-                });
-            this.refs.selectAllCheckbox.checked = allSelected;
-            this.refs.selectAllCheckbox.indeterminate = selectedCount > 0 && !allSelected;
-        }
-    }
-
-    clearSelection() {
-        this.state.selectedEntries.clear();
-        this.state.selectedEntryData.clear();
-        document.querySelectorAll('.entry-checkbox').forEach(checkbox => {
-            checkbox.checked = false;
-        });
-        this.updateSelectionUI();
-    }
-
-    bulkDownload() {
-        const selectedEntries = this.getSelectedEntries();
-        const files = selectedEntries.filter(e => !e.is_dir);
-
-        if (files.length === 0) {
-            window.createToast('No files selected for download', 'warning');
-            return;
-        }
-
-        files.forEach(entry => {
-            this.downloadFile(entry.path, entry.name);
-        });
-
-        window.createToast(`Downloading ${files.length} file(s)`, 'success');
-    }
-
-    async bulkDelete() {
-        const selectedEntries = this.getSelectedEntries();
-        const torrents = selectedEntries.filter(e => e.can_delete && e.info_hash);
-
-        if (torrents.length === 0) {
-            window.createToast('No items selected for deletion', 'warning');
-            return;
-        }
-
-        const names = torrents.map(t => t.name).join('\n');
-        if (!confirm(`Delete ${torrents.length} torrent(s)?\n\n${names}\n\nThis will remove the items from the management system.`)) {
-            return;
-        }
-
-        const ids = [...new Set(torrents.map(t => t.info_hash).filter(Boolean))];
-        try {
-            const response = await fetch(`${window.urlBase}api/browse/torrents/batch`, {
-                method: 'DELETE',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ids})
-            });
-            if (!response.ok) throw new Error('Failed to delete selected items');
-            window.createToast(`Deleted ${ids.length} torrent(s)`, 'success');
-            this.clearSelection();
-            this.refresh();
-        } catch (error) {
-            console.error('Error deleting selected items:', error);
-            window.createToast('Failed to delete selected items', 'error');
-        }
-    }
-
-    getSelectedEntries() {
-        return Array.from(this.state.selectedEntryData.values()).filter(Boolean);
-    }
-
-    async bulkRecheck() {
-        const selected = this.getSelectedEntries();
-        if (!selected.length) {
-            window.createToast('No items selected', 'warning');
-            return;
-        }
-        for (const entry of selected) {
-            if (entry?.name) await this.recheckEntry(entry.name);
+            if (!response.ok || !(await response.json()).success) throw new Error();
+            window.createToast('Library entries deleted.');
+        } catch {
+            window.createToast('Deletion was not confirmed for every entry. Review the refreshed list.', 'error');
+        } finally {
+            this.removing = false;
+            this.load();
         }
     }
 }
+
+if (typeof module !== 'undefined') module.exports = FileBrowser;

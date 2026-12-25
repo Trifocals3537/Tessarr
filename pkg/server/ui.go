@@ -186,15 +186,24 @@ func (s *Server) DownloadHandler(w http.ResponseWriter, r *http.Request) {
 	for _, d := range cfg.Debrids {
 		debrids = append(debrids, d.Name)
 	}
+	type category struct{ Name, Provider string }
+	categories := make([]category, 0, len(cfg.Arrs))
+	for _, a := range cfg.Arrs {
+		categories = append(categories, category{a.Name, a.SelectedDebrid})
+	}
 	data := map[string]any{
-		"URLBase":                 cfg.URLBase,
-		"Page":                    "download",
-		"Title":                   "Add download",
-		"Debrids":                 debrids,
-		"HasMultiDebrid":          len(debrids) > 1,
-		"downloadFolder":          cfg.DownloadFolder,
-		"alwaysRemoveTrackerURLS": cfg.AlwaysRmTrackerUrls,
-		"SetupError":              cfg.SetupError(),
+		"Categories":          categories,
+		"HasUsenet":           len(cfg.Usenet.Providers) > 0,
+		"URLBase":             cfg.URLBase,
+		"Page":                "download",
+		"Title":               "Add download",
+		"Debrids":             debrids,
+		"DownloadFolder":      cfg.DownloadFolder,
+		"AlwaysRmTrackerUrls": cfg.AlwaysRmTrackerUrls,
+		"MaxImportItems":      utils.MaxImportItems,
+		"MaxMetadataBytes":    utils.MaxMetadataFileBytes,
+		"MaxImportBytes":      utils.MaxImportRequestBytes,
+		"SetupError":          cfg.SetupError(),
 	}
 	err := s.templates.ExecuteTemplate(w, "layout", data)
 	if err != nil {

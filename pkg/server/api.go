@@ -718,6 +718,14 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	s.handleConfigChange(w, r, false)
+}
+
+func (s *Server) handlePreviewConfig(w http.ResponseWriter, r *http.Request) {
+	s.handleConfigChange(w, r, true)
+}
+
+func (s *Server) handleConfigChange(w http.ResponseWriter, r *http.Request, preview bool) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
@@ -738,7 +746,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Warning", `299 - "POST /api/config is deprecated; use PUT for replacement or PATCH for partial updates"`)
 	}
 	var clientErr error
-	result, err := config.Update(func(draft *config.Config) error {
+	edit := func(draft *config.Config) error {
 		newConfig, decodeErr := decodeConfigUpdate(r.Method, bytes.NewReader(body), draft)
 		if decodeErr != nil {
 			clientErr = decodeErr
@@ -776,7 +784,32 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		*draft = *newConfig
 		return nil
-	})
+	}
+	var result config.UpdateResult
+	switch {
+	case preview:
+		result.RestartRequired, err = config.PreviewUpdate(edit)
+	case r.URL.Query().Get("restart") == "deny":
+		result, err = config.UpdateLive(edit)
+	default:
+		result, err = config.Update(edit)
+	}
+	if errors.Is(err, config.ErrRestartRequired) {
+		http.Error(w, "The configuration now requires a restart. Review the changes again.", http.StatusConflict)
+		return
+	}
+	if preview {
+		w.Header().Set("Cache-Control", "no-store")
+		switch {
+		case clientErr != nil:
+			http.Error(w, "Invalid configuration: "+clientErr.Error(), http.StatusBadRequest)
+		case err != nil:
+			http.Error(w, "Could not preview configuration", http.StatusInternalServerError)
+		default:
+			utils.JSONResponse(w, map[string]bool{"restart_required": result.RestartRequired}, http.StatusOK)
+		}
+		return
+	}
 	if err != nil {
 		if clientErr != nil {
 			s.logger.Warn().Err(clientErr).Msg("Rejected configuration update")

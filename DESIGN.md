@@ -68,6 +68,14 @@ Open **Streams** first. Keep **Providers**, **Mount**, **System** and **Logs** d
 - Keep provider speed tests and mount maintenance manual. Confirm cache cleanup and purge separately.
 - Read logs only on demand. Search the displayed excerpt locally, render it as text and link to the complete log.
 
+## Settings and setup
+
+Group settings by application, connections and library. Keep the current section in the URL. Mark unsaved sections and edited controls, and keep the save decision visible while scrolling.
+
+- Compare the form against its loaded state. Preview only the resulting merge patch using the server's restart rules. Disable saving until the latest draft is checked. Apply live changes with a restart guard and confirm disruptive changes explicitly.
+- Keep account credentials separate from the settings patch. Browsing a mount backend must leave the selected backend alone.
+- Guide setup through access, debrid, Usenet, downloads and mounting. Offer sign-in skipping only for a loopback listener. Let users edit individual steps from the final review and clearly identify the restart. Never display passwords or API keys in the review.
+
 ## Verification
 
 Check keyboard navigation, visible focus, reduced motion, both themes and widths down to 320 px. Include long names, mixed sources, slow responses, empty results and a non-root URL base. Use synthetic entries. Rebuild the checked-in assets with `npm run build`, run `npm test` and test the affected Go package before shipping.

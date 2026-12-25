@@ -2,6 +2,7 @@
 class ConfigManager {
     constructor() {
         this.debridCount = 0;
+        this.debridOptions = new WeakMap();
         this.arrCount = 0;
         this.usenetProviderCount = 0;
         this.debridDirectoryCounts = {};
@@ -26,6 +27,7 @@ class ConfigManager {
     }
 
     init() {
+        this.review = new SettingsReview(this);
         this.bindEvents();
         this.loadConfiguration();
         this.setupMagnetHandler();
@@ -41,9 +43,6 @@ class ConfigManager {
     }
 
     bindEvents() {
-        // Form submission
-        this.refs.configForm.addEventListener('submit', (e) => this.saveConfiguration(e));
-
         // Add buttons
         this.refs.addDebridBtn.addEventListener('click', () => this.addDebridConfig());
         this.refs.addArrBtn.addEventListener('click', () => this.addArrConfig());
@@ -96,8 +95,10 @@ class ConfigManager {
 
             const config = await response.json();
             this.populateForm(config);
+            this.review.ready();
 
         } catch (error) {
+            this.review.loadFailed();
             console.error('Error loading configuration:', error);
             window.tessarrUtils.createToast('Error loading configuration', 'error');
         }
@@ -350,7 +351,7 @@ class ConfigManager {
             'vfs_cache_poll_interval', 'vfs_read_chunk_size', 'vfs_read_chunk_size_limit', 'buffer_size', 'bw_limit',
             'uid', 'gid', 'vfs_read_ahead', 'attr_timeout', 'dir_cache_time', 'poll_interval', 'umask',
             'no_modtime', 'no_checksum', 'log_level', 'vfs_cache_min_free_space', 'vfs_fast_fingerprint', 'vfs_read_chunk_streams',
-            'async_read', 'use_mmap'
+            'async_read', 'use_mmap', 'vfs_disk_space_total'
         ];
 
         fields.forEach(field => {
@@ -427,8 +428,10 @@ class ConfigManager {
         const debridHtml = this.getDebridTemplate(this.debridCount, data);
         this.refs.debridConfigs.insertAdjacentHTML('beforeend', debridHtml);
 
-        // Initialize WebDAV toggle for this debrid
+        // Merge Patch replaces the whole array. Keep options without form controls
+        // on their own row, even if an earlier account is removed.
         const newDebrid = this.refs.debridConfigs.lastElementChild;
+        this.debridOptions.set(newDebrid, data);
 
         // Add event listener to name input for real-time updates
         const nameInput = newDebrid.querySelector(`[name="debrid[${this.debridCount}].name"]`);
@@ -457,20 +460,7 @@ class ConfigManager {
         // Initialize directory management
         this.debridDirectoryCounts[this.debridCount] = 0;
 
-        // Add directories if they exist
-        if (data.directories) {
-            Object.entries(data.directories).forEach(([dirName, dirData]) => {
-                const dirIndex = this.addDirectory(this.debridCount, {name: dirName, ...dirData});
-
-                // Add filters if available
-                if (dirData.filters) {
-                    Object.entries(dirData.filters).forEach(([filterType, filterValue]) => {
-                        this.addFilter(this.debridCount, dirIndex, filterType, filterValue);
-                    });
-                }
-            });
-        }
-
+        // Legacy directories are preserved with the row. Virtual folders are global.
         this.debridCount++;
 
         // Update all Arr config debrid dropdowns
@@ -515,7 +505,7 @@ class ConfigManager {
                 </div>
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
                         <div>
-                            <label class="label" for="debrid[${index}].name">
+                            <label class="label" for="debrid[${index}].provider">
                                 <span class=" font-medium">Service Type</span>
                             </label>
                             <select class="select w-full" name="debrid[${index}].provider" id="debrid[${index}].provider" required>
@@ -533,7 +523,7 @@ class ConfigManager {
                             </label>
                             <input type="text" class="input w-full" 
                                    name="debrid[${index}].name" id="debrid[${index}].name" 
-                                   placeholder="realdebrid">
+                                   placeholder="realdebrid" required>
                             <span class="text-sm opacity-70">A unique name for this debrid account</span>
                         </div>
 
@@ -1148,59 +1138,6 @@ class ConfigManager {
         `;
     }
 
-    async saveConfiguration(e) {
-        e.preventDefault();
-
-        // Show loading overlay
-        this.refs.loadingOverlay.classList.remove('hidden');
-
-        try {
-            const config = this.collectFormData();
-
-            // Validate configuration
-            const validation = this.validateConfiguration(config);
-            if (!validation.valid) {
-                throw new Error(validation.errors.join('\n'));
-            }
-
-            const response = await window.tessarrUtils.fetcher('/api/config', {
-                method: 'PATCH',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(config)
-            });
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || 'Failed to save configuration');
-            }
-
-            let restarted = true;
-            try {
-                const result = await response.json();
-                restarted = result.restarted !== false;
-            } catch (_) {
-                // Older backends return no body; assume a restart happened.
-            }
-
-            if (restarted) {
-                window.tessarrUtils.createToast('Configuration saved successfully! Services are restarting...', 'success');
-                // Reload page after a delay to allow services to restart
-                setTimeout(() => {
-                    window.location.reload();
-                }, 2000);
-            } else {
-                // Applied live — no restart, no disruptive reload.
-                window.tessarrUtils.createToast('Configuration saved and applied.', 'success');
-                this.refs.loadingOverlay.classList.add('hidden');
-            }
-
-        } catch (error) {
-            console.error('Error saving configuration:', error);
-            window.tessarrUtils.createToast(`Error saving configuration: ${error.message}`, 'error');
-            this.refs.loadingOverlay.classList.add('hidden');
-        }
-    }
-
     validateConfiguration(config) {
         const errors = [];
 
@@ -1412,6 +1349,7 @@ class ConfigManager {
             }
 
             const debrid = {
+                ...this.debridOptions.get(debridCard),
                 name: nameInput.value,
                 provider: providerInput.value,
                 api_key: this.collectSecretValue(apiKeyInput),
@@ -1530,7 +1468,7 @@ class ConfigManager {
         row.className = 'grid grid-cols-1 md:grid-cols-12 gap-2 queue-cleanup-custom-row';
         row.innerHTML = `
             <input type="text" class="md:col-span-7 input input-sm w-full min-w-0 queue-cleanup-match"
-                   placeholder="text in status message, e.g. stalled"
+                   placeholder="text in status message, e.g. stalled" required pattern=".*\\S.*"
                    value="${esc(match)}">
             <select class="md:col-span-4 select select-sm w-full queue-cleanup-action">
                 ${this.queueCleanupActionOptions(action)}
@@ -1610,6 +1548,7 @@ class ConfigManager {
             vfs_read_chunk_size: getElementValue('vfs_read_chunk_size', ''),
             vfs_read_chunk_size_limit: getElementValue('vfs_read_chunk_size_limit', 'off'),
             vfs_cache_min_free_space: getElementValue('vfs_cache_min_free_space', ''),
+            vfs_disk_space_total: getElementValue('vfs_disk_space_total', ''),
             vfs_fast_fingerprint: getElementValue('vfs_fast_fingerprint', false),
             vfs_read_chunk_streams: getElementValue('vfs_read_chunk_streams', 0),
             use_mmap: getElementValue('use_mmap', false),
@@ -1760,12 +1699,12 @@ class ConfigManager {
                                                class="input input-bordered input-sm flex-1"
                                                name="virtual_folder_${id}_filter_key_${index}"
                                                value="${window.tessarrUtils.escapeHtml(key)}"
-                                               placeholder="Filter key (e.g., name, category)">
+                                               required placeholder="Filter key (e.g., name, category)">
                                         <input type="text"
                                                class="input input-bordered input-sm flex-1"
                                                name="virtual_folder_${id}_filter_value_${index}"
                                                value="${window.tessarrUtils.escapeHtml(value)}"
-                                               placeholder="Filter value (e.g., *movie*, tv)">
+                                               required placeholder="Filter value (e.g., *movie*, tv)">
                                         <button type="button" class="btn btn-sm btn-ghost btn-circle" onclick="configManager.removeVirtualFolderFilter(${id}, ${index});">
                                             <i class="bi bi-trash"></i>
                                         </button>
@@ -1800,11 +1739,11 @@ class ConfigManager {
                 <input type="text"
                        class="input input-bordered input-sm flex-1"
                        name="virtual_folder_${folderId}_filter_key_${newIndex}"
-                       placeholder="Filter key (e.g., name, category)">
+                       required placeholder="Filter key (e.g., name, category)">
                 <input type="text"
                        class="input input-bordered input-sm flex-1"
                        name="virtual_folder_${folderId}_filter_value_${newIndex}"
-                       placeholder="Filter value (e.g., *movie*, tv)">
+                       required placeholder="Filter value (e.g., *movie*, tv)">
                 <button type="button" class="btn btn-sm btn-ghost btn-circle" onclick="configManager.removeVirtualFolderFilter(${folderId}, ${newIndex});">
                     <i class="bi bi-trash"></i>
                 </button>
@@ -1836,7 +1775,7 @@ class ConfigManager {
     }
 
     collectVirtualFolders() {
-        const customFolders = {};
+        const customFolders = Object.create(null);
         const folderElements = this.refs.virtualFoldersContainer.querySelectorAll('[data-virtual-folder]');
 
         folderElements.forEach(folderEl => {
@@ -1845,7 +1784,7 @@ class ConfigManager {
             const folderName = nameInput ? nameInput.value.trim() : '';
 
             if (folderName) {
-                const filters = {};
+                const filters = Object.create(null);
                 const filterContainer = document.getElementById(`virtual_folder_${id}_filters`);
                 const filterElements = filterContainer.querySelectorAll('[data-filter-index]');
 
@@ -1955,7 +1894,7 @@ class ConfigManager {
                         </label>
                         <input type="text" class="input w-full"
                                name="usenet.providers[${index}].username"
-                               id="usenet_provider_${index}_username"
+                               id="usenet_provider_${index}_username" required
                                autocomplete="off">
                         <span class="text-sm opacity-70">NNTP username</span>
                     </div>
@@ -1966,7 +1905,7 @@ class ConfigManager {
                         <div class="password-toggle-container">
                             <input type="password" class="input input-has-toggle"
                                    name="usenet.providers[${index}].password"
-                                   id="usenet_provider_${index}_password"
+                                   id="usenet_provider_${index}_password" required
                                    autocomplete="new-password">
                             <button type="button" class="password-toggle-btn">
                                 <i class="bi bi-eye" id="usenet_provider_${index}_password_icon"></i>

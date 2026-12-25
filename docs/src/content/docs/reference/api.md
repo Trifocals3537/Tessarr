@@ -58,11 +58,20 @@ curl -H "Authorization: Bearer TOKEN" \
   http://localhost:8282/api/config
 ```
 
+### PATCH /api/config/preview
+
+Validate a proposed merge patch against the current configuration and return
+`{"restart_required":true}` or `{"restart_required":false}`. This endpoint uses the
+same validation and secret placeholders as a save. It leaves the configuration
+and running service unchanged.
+
 ### PATCH /api/config
 
 Update only the supplied configuration fields. Omitted fields are preserved.
 The request uses [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396)
-semantics, so setting a field to `null` removes it.
+semantics, so setting a field to `null` removes it. Use `?restart=deny` to reject
+a change with HTTP 409 before saving if it would require a restart. This also
+protects against other changes made since the preview.
 
 When updating an existing provider entry, send the redaction placeholder back
 unchanged to preserve that entry's stored secret, send a new value to replace

@@ -5,6 +5,7 @@
 @import "./css/queue.css";
 @import "./css/workflows.css";
 @import "./css/activity.css";
+@import "./css/settings.css";
 
 @plugin "daisyui" {
     themes: light --default, dark --prefersdark;

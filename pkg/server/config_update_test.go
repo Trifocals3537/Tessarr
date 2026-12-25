@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -164,6 +165,66 @@ func TestDecodeConfigUpdateRejectsNonObjectAndOversizedBodies(t *testing.T) {
 	oversized := strings.NewReader(strings.Repeat(" ", maxConfigRequestBytes+1))
 	if _, err := decodeConfigUpdate(http.MethodPatch, oversized, representativeConfig()); err == nil {
 		t.Fatal("oversized PATCH succeeded")
+	}
+}
+
+func TestConfigPreviewAndLiveGuard(t *testing.T) {
+	previous := config.GetMainPath()
+	dir := t.TempDir()
+	config.Reset()
+	t.Cleanup(func() {
+		config.Reset()
+		config.SetConfigPath(previous)
+	})
+	if err := config.SetConfigPath(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	initial := `{"bind_address":"127.0.0.1","port":"8282","log_level":"info","mount":{"type":"none"},
+		"debrids":[{"name":"primary","provider":"realdebrid","api_key":"example"}],"download_folder":"/downloads"}`
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	active := config.Get()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		status  int
+		restart bool
+	}{
+		{"log level", `{"log_level":"debug"}`, 200, false},
+		{"inactive mount", `{"mount":{"dfs":{"chunk_size":"64MB"}}}`, 200, false},
+		{"mixed", `{"port":"8283","log_level":"debug"}`, 200, true},
+		{"preserve secret", `{"debrids":[{"name":"primary","provider":"realdebrid","api_key":"__TESSARR_REDACTED__"}]}`, 200, false},
+		{"incomplete", `{"debrids":[]}`, 400, false},
+		{"bad patch", `[]`, 400, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := httptest.NewRecorder()
+			s.handlePreviewConfig(res, httptest.NewRequest(http.MethodPatch, "/api/config/preview", strings.NewReader(tc.body)))
+			if res.Code != tc.status || strings.Contains(res.Body.String(), "example") {
+				t.Fatalf("unexpected preview: %d %s", res.Code, res.Body)
+			}
+			if res.Code == 200 {
+				var got map[string]bool
+				if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil || len(got) != 1 || got["restart_required"] != tc.restart {
+					t.Fatalf("preview: %s, err: %v", res.Body, err)
+				}
+			}
+		})
+	}
+	res := httptest.NewRecorder()
+	s.handleUpdateConfig(res, httptest.NewRequest(http.MethodPatch, "/api/config?restart=deny", strings.NewReader(`{"port":"8383"}`)))
+	if res.Code != http.StatusConflict || s.restartPending || config.Get() != active {
+		t.Fatalf("unexpected live-only result: %d, pending: %v", res.Code, s.restartPending)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(before) != string(after) {
+		t.Fatalf("configuration changed on disk, err: %v", err)
 	}
 }
 

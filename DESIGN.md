@@ -61,6 +61,13 @@ Open **Needs attention** first. Expand the linked entry or the most recent failu
 - Review the named entries and linked files before requesting replacement. Recheck the stored evidence at confirmation and never send an empty replacement list. Acknowledgement of a run or recheck is distinct from its result.
 - Keep **Run history**, **PAR2 recovery** and **Cleanup** separate. Confirm the chosen recovery target and NZB. Preserve workflow identity and revision when resolving cleanup. Distinguish clearing saved checks from clearing history or removing files.
 
+## Activity
+
+Open **Streams** first. Keep **Providers**, **Mount**, **System** and **Logs** directly linkable. Show shared library totals once. Label the time of the last successful fetch and keep the last response visible on refresh errors.
+
+- Keep provider speed tests and mount maintenance manual. Confirm cache cleanup and purge separately.
+- Read logs only on demand. Search the displayed excerpt locally, render it as text and link to the complete log.
+
 ## Verification
 
 Check keyboard navigation, visible focus, reduced motion, both themes and widths down to 320 px. Include long names, mixed sources, slow responses, empty results and a non-root URL base. Use synthetic entries. Rebuild the checked-in assets with `npm run build`, run `npm test` and test the affected Go package before shipping.

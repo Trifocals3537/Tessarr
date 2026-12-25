@@ -1,0 +1,45 @@
+.activity-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1.35rem 0.8rem;
+}
+.activity-grid > div { border-left: 2px solid var(--app-line); padding-left: 0.9rem; }
+.activity-grid dd:not(.work-muted) { font-size: 1.1rem; font-weight: 590; margin-block: 0.18rem; letter-spacing: -0.02em; }
+.activity-row, .speed-controls { display: flex; align-items: center; gap: 1rem; }
+.activity-row > i { color: var(--color-primary); font-size: 1.15rem; }
+.activity-copy { min-width: 0; flex: 1; }
+.activity-copy strong { font-weight: 580; }
+.activity-copy p, .speed-controls small { margin-top: 0.2rem; display: block; }
+.activity-value, .stream-file { font: 0.8rem/1.5 var(--app-mono); }
+.stream-row summary::-webkit-details-marker { display: none; }
+.stream-row summary::after { content: '+'; font-family: var(--app-mono); color: var(--app-muted); }
+.stream-row[open] summary::after { content: '−'; }
+.stream-row summary:hover { background: var(--app-tint); }
+.speed-controls span { text-align: right; max-width: 22rem; }
+.speed-controls button { flex-shrink: 0; }
+.provider-accounts { padding: 0 1.1rem 0.85rem; }
+.provider-accounts > p { margin-top: 0.6rem; }
+.provider-accounts .activity-row { border-top: 1px solid var(--app-line); margin-top: 0.6rem; padding: 0.7rem 0 0; }
+.log-controls { display: grid; gap: 0.6rem; grid-template-columns: 10rem minmax(0, 1fr) auto; }
+#logLines { max-height: 60vh; overflow: auto; font: 0.78rem/1.6 var(--app-mono); }
+#logLines li { padding: 0.65rem 1rem; white-space: pre-wrap; }
+#logLines li:hover { background: var(--app-tint); }
+#nzb-rejections-table table { table-layout: fixed; }
+#nzb-rejections-table th:nth-child(2) { width: 22%; }
+#nzb-rejections-table :is(td, th) { white-space: normal; padding: 0.6rem 0.25rem; }
+@media (max-width: 860px) {
+    .activity-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem 0.5rem; }
+    .activity-grid > div { padding-left: 0.55rem; }
+    .activity-grid dd:not(.work-muted) { font-size: 0.96rem; }
+    .activity-row { flex-wrap: wrap; gap: 0.65rem; }
+    .speed-controls { width: 100%; justify-content: space-between; }
+    .speed-controls span { text-align: left; }
+}
+@media (max-width: 560px) {
+    .activity .work-tabs { justify-content: space-between; gap: 0.25rem; }
+    .activity .work-tabs a { font-size: clamp(0.71rem, 3vw, 0.8rem); gap: 0.2rem; }
+    .activity .app-count { font-size: 0.71rem; padding-inline: 0.2rem; }
+    .log-controls { grid-template-columns: minmax(0, 1fr) auto; }
+    #logFilter { grid-row: 2; grid-column: 1 / -1; }
+    #logLines li { padding: 0.55rem 0.7rem; }
+}

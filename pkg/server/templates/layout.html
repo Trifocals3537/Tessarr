@@ -85,9 +85,6 @@
                     <button id="refresh-stats" type="button" class="app-button">
                         <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Refresh
                     </button>
-                    <a href="{{.URLBase}}debug/logs" target="_blank" rel="noopener noreferrer" class="app-button">
-                        <i class="bi bi-journal-text" aria-hidden="true"></i>Logs
-                    </a>
                     {{ end }}
                     {{ if ne .Page "download" }}
                     <a href="{{.URLBase}}download" class="app-button app-primary">
@@ -156,6 +153,7 @@
 <script src="{{.URLBase}}assets/js/setup.js"></script>
 {{ else if eq .Page "stats" }}
 <script src="{{.URLBase}}assets/js/nzb-admission.js"></script>
+<script src="{{.URLBase}}assets/js/activity.js"></script>
 {{ end }}
 </body>
 </html>

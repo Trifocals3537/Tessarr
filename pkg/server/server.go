@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"errors"
@@ -303,14 +304,14 @@ func serveHTTP(ctx context.Context, srv *http.Server, listener net.Listener, shu
 }
 
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
-	s.streamLogFile(w, "tessarr.log")
+	s.streamLogFile(w, r, "tessarr.log")
 }
 
 func (s *Server) getRcloneLogs(w http.ResponseWriter, r *http.Request) {
-	s.streamLogFile(w, "rclone.log")
+	s.streamLogFile(w, r, "rclone.log")
 }
 
-func (s *Server) streamLogFile(w http.ResponseWriter, name string) {
+func (s *Server) streamLogFile(w http.ResponseWriter, r *http.Request, name string) {
 	rooted, _, err := safepath.OpenRoot(logger.GetLogPath())
 	if err != nil {
 		http.Error(w, "Error reading log file", http.StatusInternalServerError)
@@ -345,7 +346,36 @@ func (s *Server) streamLogFile(w http.ResponseWriter, name string) {
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")
 
+	if r.URL.Query().Get("tail") == "1" {
+		tail, err := recentLog(file, openedInfo.Size())
+		if err != nil {
+			http.Error(w, "Unable to read recent logs", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(tail)
+		return
+	}
 	if _, err := io.Copy(w, file); err != nil {
 		s.logger.Warn().Err(err).Str("log_file", name).Msg("Log stream ended early")
 	}
+}
+
+// The Activity view needs a bounded snapshot even for large or growing logs.
+// Use the already verified file descriptor, preserving the full-log endpoint.
+const recentLogBytes = 64 << 10
+
+func recentLog(file io.ReaderAt, size int64) ([]byte, error) {
+	start := max(int64(0), size-recentLogBytes-1)
+	buf, err := io.ReadAll(io.NewSectionReader(file, start, size-start))
+	if err != nil {
+		return nil, err
+	}
+	if len(buf) > recentLogBytes {
+		if end := bytes.IndexByte(buf, '\n'); end >= 0 && end+1 < len(buf) {
+			buf = buf[end+1:]
+		} else {
+			buf = buf[1:]
+		}
+	}
+	return buf, nil
 }

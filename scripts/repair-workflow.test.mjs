@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+globalThis.window = {urlBase: '/gateway/'};
+await import('../pkg/server/assets/js/repair.js');
+await import('../pkg/server/assets/js/dashboard.js');
+
+function fixture() {
+    const manager = Object.create(window.RepairManager.prototype);
+    const row = {
+        entry_name: 'Movie #1', owner_info_hash: 'first', status: 'broken',
+        last_checked_at: '2026-01-01T12:00:00Z',
+        broken_files: [{file_name: 'movie.mkv', arr_name: 'Movies', arr_file_id: 11}]
+    };
+    const dialog = {open:true, close() { this.open = false; }};
+    const fields = {replacementDialog:dialog};
+    globalThis.document = {getElementById: id => fields[id]};
+    const sent = [];
+    const errors = [];
+    Object.assign(manager, {
+        api: '/gateway/api', pending: new Set(), entries:[row], review:[row], latestStatus:{enabled:true},
+        fetchJSON: async () => [structuredClone(row)], post: async (url,body) => sent.push({url,body}),
+        dialogError: (_, message) => errors.push(message), updateControls() {}, loadBroken() {}, loadStatus() {}, toast() {}
+    });
+    return {manager, row, fields, sent, errors};
+}
+
+test('replacement requires an exact active name, current broken evidence and a linked Arr file', () => {
+    const {manager, row} = fixture();
+    const ineligible = [
+        {dirty:true}, {archived:true}, {cleared:true}, {status:'repairing'}, {status:'healthy'},
+        {entry_name:''}, {entry_name:' '}, {entry_name:' other '}, {broken_files:[]},
+        {broken_files:[{arr_file_id:11}]}, {broken_files:[{arr_name:'Movies'}]}
+    ].map(update => ({...row, ...update}));
+    manager.entries.push(...ineligible);
+    assert.deepEqual(manager.eligibleEntries(), [row]);
+    manager.pending.add(row.entry_name);
+    assert.deepEqual(manager.eligibleEntries(), []);
+});
+
+test('replacement posts only reviewed names, including when other entries become eligible', async () => {
+    const {manager, row, sent, fields} = fixture();
+    manager.fetchJSON = async () => [structuredClone(row), {...row, entry_name:'Other'}];
+    await manager.replaceEntries();
+    assert.deepEqual(sent, [{url:'/gateway/api/repair/fix',body:{names:[row.entry_name]}}]);
+    assert.equal(fields.replacementDialog.open, false);
+});
+
+test('empty, changed, dismissed and stale replacement reviews send no request to fix', async () => {
+    const {manager, row, sent, fields, errors} = fixture();
+    manager.review = [];
+    await manager.replaceEntries();
+    manager.review = [row];
+    for (const change of [{dirty:true}, {owner_info_hash:'other'}, {broken_files:[{arr_name:'Movies',arr_file_id:99}]}]) {
+        manager.fetchJSON = async () => [{...row,...change}];
+        await manager.replaceEntries();
+    }
+    assert.equal(errors.length,3);
+    manager.fetchJSON = async () => { fields.replacementDialog.close(); return [row]; };
+    await manager.replaceEntries();
+    assert.equal(sent.length,0);
+});
+
+test('library and media rechecks send explicit independent scopes', () => {
+    const {manager,fields} = fixture();
+    Object.assign(fields,{
+        checkScope:{value:'library'}, runAutoRepair:{checked:false}, runProtocol:{value:'nzb'},
+        runIgnoreLastChecked:{checked:true},runUnrestrictLink:{checked:true},
+        recheckArr:{value:'Movies'},recheckMediaId:{value:' 123 '}
+    });
+    assert.deepEqual(manager.runRequest(),['/repair/run',{
+        auto_repair:false, protocol:'nzb', ignore_last_checked:true, unrestrict_link:false
+    }]);
+    fields.checkScope.value = 'media';
+    assert.deepEqual(manager.runRequest(),['/repair/recheck/media',{arr:'Movies',media_id:'123',fix:false}]);
+    fields.runAutoRepair.checked = true;
+    assert.equal(manager.runRequest()[1].fix,true);
+    fields.recheckMediaId.value = ' ';
+    assert.throws(() => manager.runRequest(),/media ID/);
+});
+
+test('dirty, undated and overdue checks stay distinct from verified success', () => {
+    const {manager,row} = fixture();
+    const passed = {...row,status:'healthy'};
+    assert.equal(manager.checkStatus(passed),'healthy');
+    assert.equal(manager.checkStatus({...passed,last_checked_at:'0001-01-01T00:00:00Z'}),'stale');
+    assert.equal(manager.checkStatus({...passed,next_check_due_at:'2001-01-01T00:00:00Z'}),'stale');
+    assert.equal(manager.checkStatus({...row,dirty:true}),'stale');
+    manager.pending.add(row.entry_name);
+    assert.equal(manager.checkStatus(row),'repairing');
+});
+
+test('queue uses the verified name in the repair fragment and preserves the base path', () => {
+    window.tessarrUtils = {joinURL:(base,path) => base+path};
+    const dashboard = Object.create(globalThis.TessarrTorrentDashboard.prototype);
+    const html = dashboard.renderDetails({info_hash:'id',state:'pausedUP',name:'Display'},0,
+        {entry:'A + B / #1',status:'broken'});
+    assert.match(html, /href="\/gateway\/repair#entry=A\+%2B\+B\+%2F\+%231"/);
+});

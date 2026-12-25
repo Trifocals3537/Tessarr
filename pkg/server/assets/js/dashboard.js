@@ -341,6 +341,7 @@ class TorrentDashboard {
         const hash = this.escapeHtml(entry.info_hash);
         const torrent = entry.protocol === 'torrent';
         const pageURL = path => this.escapeHtml(window.tessarrUtils.joinURL(window.urlBase, path));
+        const repairURL = check?.entry ? 'repair#' + new URLSearchParams({entry: check.entry}) : 'repair';
         const needsReview = check?.status === 'broken' || check?.status === 'stale';
         const needsLogs = entry.state === 'error' || entry.state === 'stalledDL';
         const field = (label, value) => `<div><dt>${label}</dt><dd>${this.escapeHtml(value)}</dd></div>`;
@@ -357,7 +358,7 @@ class TorrentDashboard {
                 <div class="queue-id"><dt>${torrent ? 'Info hash' : 'ID'}</dt><dd>${hash}</dd></div>
             </dl>
             <div class="app-actions">
-                ${needsReview ? `<a class="app-button app-primary" data-action="repair" href="${pageURL('repair')}">Review in Repair</a>` : ''}
+                ${needsReview ? `<a class="app-button app-primary" data-action="repair" href="${pageURL(repairURL)}">Review in Repair</a>` : ''}
                 ${needsLogs ? `<a class="app-button" data-action="logs" href="${pageURL('debug/logs')}" target="_blank" rel="noopener noreferrer">View logs</a>` : ''}
                 <button type="button" class="app-button" data-action="copy-name">Copy name</button>
                 ${torrent ? '<button type="button" class="app-button" data-action="copy-magnet">Copy magnet</button>' : ''}

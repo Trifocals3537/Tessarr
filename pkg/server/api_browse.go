@@ -35,10 +35,9 @@ type BrowseEntry struct {
 
 type browseCheck struct {
 	queueFileCheck
-	Entry      string `json:"entry"`
-	Files      int    `json:"files"`
-	Broken     int    `json:"broken"`
-	FailedFile bool   `json:"failed_file,omitempty"`
+	Files      int  `json:"files"`
+	Broken     int  `json:"broken"`
+	FailedFile bool `json:"failed_file,omitempty"`
 }
 
 // Read stored evidence once per visible entry. A folder check describes the
@@ -60,7 +59,7 @@ func addBrowseChecks(rows []BrowseEntry, parent string, lookup func(string) (*st
 		if check == nil {
 			continue
 		}
-		row.Check = &browseCheck{queueFileCheck: *check, Entry: health.EntryName,
+		row.Check = &browseCheck{queueFileCheck: *check,
 			Files: health.FileCount, Broken: health.BrokenCount}
 		if parent == "" || check.Status != storage.HealthBroken {
 			continue

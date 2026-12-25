@@ -448,9 +448,9 @@ class TessarrUtils {
         document.addEventListener('click', (e) => {
             const link = e.target.closest('a[href^="#"]');
             if (link && !link.classList.contains('app-skip') && link.getAttribute('href') !== '#') {
-                e.preventDefault();
-                const target = document.querySelector(link.getAttribute('href'));
+                const target = document.getElementById(link.getAttribute('href').slice(1));
                 if (target) {
+                    e.preventDefault();
                     target.scrollIntoView({behavior: 'smooth', block: 'start'});
                 }
             }

@@ -52,6 +52,15 @@ Use the shared patterns in `assets/css/workflows.css` for source switches, form 
 - Label whole-entry checks separately from individual file failures. A recheck targets the entry. Only show a file failure that matches the stored ownership and file evidence. Never infer health from a directory name.
 - Keep routine downloads one click away. Require a named review before deleting library entries and explain the effect on provider copies.
 
+## Repair
+
+Open **Needs attention** first. Expand the linked entry or the most recent failure. Pair the filename and recorded reason with the last check time and any relevant Arr identifiers. Keep stale results visibly separate from current failures.
+
+- Queue and Browse use a URL fragment with the verified entry name to open the matching check. A missing or changed result must be explained. Opening a link never initiates repair work.
+- Manual checks default to detection only. Let the user choose the library or one movie or series. Keep replacement an explicit opt-in and explain that Arr may delete files before finding a replacement.
+- Review the named entries and linked files before requesting replacement. Recheck the stored evidence at confirmation and never send an empty replacement list. Acknowledgement of a run or recheck is distinct from its result.
+- Keep **Run history**, **PAR2 recovery** and **Cleanup** separate. Confirm the chosen recovery target and NZB. Preserve workflow identity and revision when resolving cleanup. Distinguish clearing saved checks from clearing history or removing files.
+
 ## Verification
 
 Check keyboard navigation, visible focus, reduced motion, both themes and widths down to 320 px. Include long names, mixed sources, slow responses, empty results and a non-root URL base. Use synthetic entries. Rebuild the checked-in assets with `npm run build`, run `npm test` and test the affected Go package before shipping.

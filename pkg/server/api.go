@@ -603,6 +603,7 @@ func (s *Server) handleGetTorrents(w http.ResponseWriter, r *http.Request) {
 }
 
 type queueFileCheck struct {
+	Entry         string               `json:"entry,omitempty"`
 	Status        storage.HealthStatus `json:"status"`
 	LastCheckedAt time.Time            `json:"last_checked_at,omitzero"`
 }
@@ -638,7 +639,7 @@ func storedCheck(health *storage.EntryHealth, owner string, protocol config.Prot
 		(!health.NextCheckDueAt.IsZero() && !health.NextCheckDueAt.After(time.Now()))) {
 		status = storage.HealthStale
 	}
-	return &queueFileCheck{Status: status, LastCheckedAt: health.LastCheckedAt}
+	return &queueFileCheck{Entry: health.EntryName, Status: status, LastCheckedAt: health.LastCheckedAt}
 }
 
 // Keep page boundaries stable across refreshes when many entries have the
@@ -1063,13 +1064,17 @@ func (s *Server) handleClearRepairRuns(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListEntryHealth(w http.ResponseWriter, r *http.Request) {
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
 	out := make([]*storage.EntryHealth, 0)
-	_ = s.manager.Storage().ForEachEntryHealth(func(state *storage.EntryHealth) error {
+	err := s.manager.Storage().ForEachEntryHealth(func(state *storage.EntryHealth) error {
 		if statusFilter != "" && string(state.Status) != statusFilter {
 			return nil
 		}
 		out = append(out, state)
 		return nil
 	})
+	if err != nil {
+		http.Error(w, "Unable to load entry checks", http.StatusInternalServerError)
+		return
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].EntryName < out[j].EntryName
 	})

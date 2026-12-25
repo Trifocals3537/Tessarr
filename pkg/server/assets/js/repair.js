@@ -1,68 +1,652 @@
-// Repair v2 — health checker dashboard.
-//
-// Settings live in the global Settings page; this controller only handles
-// status, run/stop, and history. Polls /api/repair/status while a run is
-// active so the UI reflects live progress.
+const repairElement = id => document.getElementById(id);
+const healthNames = {broken: 'Broken', repairing: 'Checking', stale: 'Recheck needed', healthy: 'Healthy', unknown: 'Unknown', unsupported: 'Unsupported'};
+
+function repairNode(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text) element.textContent = text;
+    return element;
+}
+
+function repairAction(text, handler, style = 'app-button') {
+    const button = repairNode('button', style, text);
+    button.type = 'button';
+    button.addEventListener('click', handler);
+    return button;
+}
+
+function repairTime(value) {
+    const date = new Date(value);
+    return value && date.getFullYear() > 1 ? date.toLocaleString() : '';
+}
+
 class RepairManager {
     constructor() {
-        this.api = (window.API || '/api').replace(/\/$/, '');
-        this.statusTimer = null;
-        this.activeRunId = null;
-        this.brokenState = {items: [], page: 1, pageSize: 25};
-        this.repairConfig = {};
+        this.api = window.urlBase + 'api';
         this.latestStatus = {};
+        this.page = 1;
+        this.pageSize = 25;
+        this.entries = [];
+        this.pending = new Set();
+        this.listRevision = this.statusRevision = this.historyRevision = 0;
         this.bind();
-        this.loadAll();
-        this.loadCleanup();
-        this.cleanupTimer = setInterval(() => this.loadCleanup(), 15000);
-		if (document.getElementById('par2Panel')) this.par2Recovery = new PAR2RecoveryManager(this.api);
-        window.addEventListener("pagehide", () => clearInterval(this.cleanupTimer), {once: true});
+        this.showPanel();
+        this.updateControls();
+        this.loadStatus();
+        this.loadConfig();
     }
 
     bind() {
-        const $ = (id) => document.getElementById(id);
-        $('runNowBtn')?.addEventListener('click', () => this.openRunModal());
-        $('stopRunBtn')?.addEventListener('click', () => this.stopRun());
-        $('fixBrokenBtn')?.addEventListener('click', () => this.fixBroken());
-        $('clearStateBtn')?.addEventListener('click', () => this.openClearStateModal());
-        $('viewBrokenBtn')?.addEventListener('click', () => this.openBrokenModal());
-        $('refreshCleanupBtn')?.addEventListener('click', () => this.loadCleanup());
-        $('refreshHistoryBtn')?.addEventListener('click', () => this.loadHistory());
-        $('refreshBrokenBtn')?.addEventListener('click', () => this.loadBroken());
-        $('clearHistoryBtn')?.addEventListener('click', () => this.clearHistory());
-        $('runRepairForm')?.addEventListener('submit', (e) => {
-            e.preventDefault();
-            this.runNow();
-        });
-        $('clearStateForm')?.addEventListener('submit', (e) => {
-            e.preventDefault();
-            this.clearState();
-        });
-        $('recheckMediaForm')?.addEventListener('submit', (e) => {
-            e.preventDefault();
-            this.recheckMedia();
-        });
-		$('brokenPaginationControls')?.addEventListener('click', (e) => {
-			const button = e.target.closest('[data-page]');
-			if (!button || button.disabled) return;
-			this.goToBrokenPage(Number.parseInt(button.dataset.page, 10));
-		});
+        const $ = repairElement;
+        for (const button of document.querySelectorAll('.repair [data-dismiss]')) {
+            button.addEventListener('click', () => button.closest('dialog').close());
+        }
+        window.addEventListener('hashchange', () => this.showPanel());
+        $('refreshBrokenBtn').addEventListener('click', () => { this.loadBroken(); this.loadStatus(); });
+        $('previousBroken').addEventListener('click', () => this.showPage(this.page - 1));
+        $('nextBroken').addEventListener('click', () => this.showPage(this.page + 1));
+        $('fixBrokenBtn').addEventListener('click', () => this.reviewReplacement(this.eligibleEntries()));
+        $('confirmReplace').addEventListener('click', () => this.replaceEntries());
+        $('runNowBtn').addEventListener('click', () => this.openRunModal());
+        $('checkScope').addEventListener('change', () => this.updateScope());
+        $('runProtocol').addEventListener('change', () => this.updateScope());
+        $('runAutoRepair').addEventListener('change', () => this.updateScope());
+        $('runRepairForm').addEventListener('submit', e => { e.preventDefault(); this.runNow(); });
+        $('stopRunBtn').addEventListener('click', () => this.stopRun());
+        $('refreshCleanupBtn').addEventListener('click', () => this.loadCleanup());
+        $('clearStateBtn').addEventListener('click', () => this.openClearStateModal());
+        $('clearStateForm').addEventListener('submit', e => { e.preventDefault(); this.clearState(); });
+        $('refreshHistoryBtn').addEventListener('click', () => this.loadHistory());
+        $('clearHistoryBtn').addEventListener('click', () => this.clearHistory());
     }
 
-    async loadAll() {
-        await Promise.all([this.loadRepairConfig(), this.loadStatus(), this.loadHistory(), this.loadArrs()]);
+    showPanel() {
+        const hash = window.location.hash.slice(1);
+        this.section = ['history', 'par2', 'cleanup'].includes(hash) ? hash : 'attention';
+        this.target = new URLSearchParams(hash).get('entry');
+        const $ = repairElement;
+        $('repairFeedback').hidden = true;
+        for (const link of $('repairTools').querySelectorAll('a')) {
+            const current = link.hash === '#' + this.section;
+            if (current) link.setAttribute('aria-current', 'location');
+            else link.removeAttribute('aria-current');
+            $(link.getAttribute('aria-controls')).hidden = !current;
+        }
+        clearInterval(this.cleanupTimer);
+        if (this.par2Recovery) {
+            this.par2Recovery.stopped = this.section !== 'par2';
+            clearTimeout(this.par2Recovery.timer);
+        }
+        if (this.section === 'attention') {
+            this.page = 1;
+            this.expanded = undefined;
+            this.loadBroken();
+        } else if (this.section === 'history') {
+            this.loadHistory();
+        } else if (this.section === 'par2') {
+            if (this.par2Recovery) this.par2Recovery.loadJobs();
+            else this.par2Recovery = new PAR2RecoveryManager(this.api);
+            if (this.recoveryQuery) {
+                $('par2Search').value = this.recoveryQuery;
+                this.recoveryQuery = '';
+                this.par2Recovery.resetTargets();
+                this.par2Recovery.search(true);
+            }
+        } else {
+            this.loadCleanup();
+            this.cleanupTimer = setInterval(() => {
+                if (!document.hidden && !$('cleanupWorkList').contains(document.activeElement)) this.loadCleanup();
+            }, 15000);
+        }
+    }
+
+    async loadConfig() {
+        try {
+            this.config = await this.fetchJSON(this.api + '/repair/config');
+            this.schedule();
+        } catch { this.config = null; this.schedule(); }
+    }
+
+    schedule() {
+        const status = this.latestStatus;
+        if (this.statusFailed || status.enabled === undefined) return;
+        const next = repairTime(status.next_run_at);
+        const schedule = !status.enabled ? 'Scheduled checks off' : next ? 'Next check ' + next : 'Scheduled checks on';
+        const auto = this.config ? 'Automatic repair ' + (this.config.auto_repair ? 'on' : 'off') : 'Automatic repair setting unavailable';
+        repairElement('repairStatusLine').textContent = schedule + ' · ' + auto;
+    }
+
+    async loadStatus() {
+        clearTimeout(this.statusTimer);
+        const revision = ++this.statusRevision;
+        try {
+            const status = await this.fetchJSON(this.api + '/repair/status');
+            if (revision !== this.statusRevision) return;
+            const last = this.latestStatus;
+            const finished = last.active_run && last.active_run.id !== status.active_run?.id;
+            const changed = last.health_counts && last.health_counts.broken !== status.health_counts?.broken;
+            this.latestStatus = status;
+            this.statusFailed = false;
+            this.renderStatus(status);
+            if (this.section === 'attention' && (finished || changed)) this.loadBroken();
+            if (this.section === 'history' && finished) this.loadHistory();
+        } catch {
+            if (revision !== this.statusRevision) return;
+            this.statusFailed = true;
+            repairElement('repairStatusLine').textContent = 'Run status unavailable. Retrying…';
+            this.updateControls();
+        } finally {
+            if (revision === this.statusRevision) {
+                this.statusTimer = setTimeout(() => this.loadStatus(), this.latestStatus.active_run ? 2000 : 15000);
+            }
+        }
+    }
+
+    updateControls() {
+        const $ = repairElement;
+        const busy = !!this.latestStatus.active_run || this.statusFailed || this.latestStatus.enabled === undefined;
+        for (const button of document.querySelectorAll('[data-needs-idle], #runNowBtn, #fixBrokenBtn, #clearStateBtn')) {
+            button.disabled = busy || !!this.pending.size;
+        }
+        $('confirmReplace').disabled = busy || this.replacing || !!this.pending.size;
+        $('runRepairSubmitBtn').disabled = busy || this.starting || !!this.pending.size;
+    }
+
+    renderStatus(status) {
+        const $ = repairElement;
+        this.schedule();
+        this.updateControls();
+        const run = status.active_run;
+        $('activeRunPanel').hidden = !run;
+        $('stopRunBtn').disabled = !run;
+        if (run) {
+            $('activeRunStage').textContent = 'Active run · ' + (run.stage || 'running');
+            $('activeRunStarted').textContent = [repairTime(run.started_at), run.id].filter(Boolean).join(' · ');
+            this.renderRunStats($('activeRunStats'), run.stats || {});
+        }
+        const counts = status.health_counts || {};
+        if (this.section !== 'attention') this.count(counts.broken || 0);
+        $('healthCountsGrid').replaceChildren(...Object.entries(healthNames).map(([key, label]) =>
+            repairNode('span', '', `${label} · ${counts[key] || 0}`)));
+    }
+
+    count(total) {
+        const badge = repairElement('brokenCountBadge');
+        badge.textContent = total;
+        badge.hidden = !total;
+    }
+
+    async loadBroken() {
+        const $ = repairElement;
+        const revision = ++this.listRevision;
+        const target = this.target;
+        try {
+            const rows = await this.fetchJSON(this.api + '/repair/health?status=broken');
+            if (revision !== this.listRevision || this.section !== 'attention') return;
+            if (!Array.isArray(rows)) throw new Error('Invalid check data');
+            const entries = rows.filter(h => h.entry_name && !h.cleared && !h.archived && h.status === 'broken');
+            entries.sort((a, b) => (Date.parse(b.last_failed_at) - Date.parse(a.last_failed_at)) ||
+                a.entry_name.localeCompare(b.entry_name));
+            const total = entries.length;
+            let notice = '';
+            if (target) {
+                const index = entries.findIndex(h => h.entry_name === target);
+                if (index >= 0) entries.unshift(...entries.splice(index, 1));
+                else {
+                    // A linked check may have changed since Browse or Queue rendered.
+                    const h = await this.fetchJSON(this.api + '/repair/health/' + encodeURIComponent(target)).catch(() => null);
+                    if (revision !== this.listRevision || this.section !== 'attention') return;
+                    if (h && h.entry_name === target && !h.archived && !h.cleared) {
+                        entries.unshift(h);
+                        notice = 'Showing the linked entry followed by any broken entries.';
+                    } else notice = 'The linked check is no longer available. Showing current broken entries.';
+                }
+            }
+            $('issueTitle').textContent = entries.length > total ? 'Entry checks' : 'Broken entries';
+            $('attentionNotice').hidden = !notice;
+            $('attentionNotice').textContent = notice;
+            this.entries = entries;
+            this.count(total);
+            this.showPage(this.page, true);
+        } catch {
+            if (revision !== this.listRevision) return;
+            this.entries = [];
+            $('brokenFooter').hidden = $('attentionNotice').hidden = true;
+            $('brokenList').replaceChildren(repairNode('p', 'work-empty', 'Could not load checks. Refresh to try again.'));
+            this.count(0);
+        }
+    }
+
+    showPage(page, refresh = false) {
+        const $ = repairElement;
+        const n = this.entries.length;
+        const pages = Math.max(1, Math.ceil(n / this.pageSize));
+        this.page = Math.max(1, Math.min(page, pages));
+        const start = (this.page - 1) * this.pageSize;
+        const rows = this.entries.slice(start, start + this.pageSize);
+        const list = $('brokenList');
+        const focus = list.contains(document.activeElement) ? document.activeElement.id : '';
+        if (!refresh || this.expanded === undefined || (this.expanded && !rows.some(h => h.entry_name === this.expanded))) {
+            this.expanded = rows[0]?.entry_name;
+        }
+        list.replaceChildren(...rows.map((h, i) => this.issue(h, i)));
+        if (!n) list.append(repairNode('p', 'work-empty', this.pending.size ?
+            'Rechecking entries…' : 'No entries are marked broken. Run checks to update library health.'));
+        $('brokenFooter').hidden = !n;
+        $('brokenPaginationInfo').textContent = `${start + 1}–${start + rows.length} of ${n}`;
+        $('brokenPaginationControls').hidden = pages <= 1;
+        $('previousBroken').disabled = this.page <= 1;
+        $('nextBroken').disabled = this.page >= pages;
+        const eligible = this.eligibleEntries().length;
+        $('fixBrokenBtn').hidden = eligible < 2;
+        $('fixBrokenBtn').textContent = `Review all ${eligible} replacements`;
+        this.updateControls();
+        if (focus) $(focus)?.focus({preventScroll: true});
+    }
+
+    // The repair service can replace only clean, broken records with an Arr
+    // file reference. Empty names would mean "all" to the legacy endpoint.
+    replaceable(h) {
+        return !!h.entry_name && h.entry_name.trim() === h.entry_name && !h.dirty && !h.cleared && !h.archived &&
+            h.status === 'broken' && !this.pending.has(h.entry_name) &&
+            h.broken_files?.some(file => file.arr_name && file.arr_file_id > 0);
+    }
+
+    eligibleEntries() {
+        return this.entries.filter(h => this.replaceable(h));
+    }
+
+    checkStatus(h, includePending = true) {
+        if ((includePending && this.pending.has(h.entry_name)) || h.status === 'repairing') return 'repairing';
+        if (h.dirty) return 'stale';
+        const overdue = repairTime(h.next_check_due_at) && Date.parse(h.next_check_due_at) <= Date.now();
+        if (h.status === 'healthy' && (!repairTime(h.last_checked_at) || overdue)) return 'stale';
+        return h.status;
+    }
+
+    issue(h, index) {
+        const name = h.entry_name;
+        const status = this.checkStatus(h);
+        const item = repairNode('article');
+        const toggle = repairNode('button', 'work-row issue-header');
+        toggle.type = 'button';
+        toggle.id = 'issue-' + index;
+        toggle.setAttribute('aria-expanded', String(this.expanded === name));
+        toggle.setAttribute('aria-controls', toggle.id + '-details');
+        const copy = repairNode('span', 'issue-name', name);
+        const protocol = h.protocol === 'nzb' ? 'Usenet' : h.protocol === 'torrent' ? 'Torrent' : '';
+        const count = h.broken_count || h.broken_files?.length;
+        const summary = count && status === 'broken' ? `${count} of ${h.file_count || count} files failed` : '';
+        const when = repairTime(h.last_checked_at);
+        copy.append(repairNode('span', 'work-muted', [protocol, summary, when && 'Checked ' + when].filter(Boolean).join(' · ')));
+        const badge = repairNode('span', 'work-tag', healthNames[status] || 'Unknown');
+        badge.dataset.tone = ({broken:'bad', repairing:'busy', stale:'warn', healthy:'good'})[status] || '';
+        const caret = repairNode('i', 'bi bi-chevron-down');
+        caret.setAttribute('aria-hidden','true');
+        toggle.append(copy, badge, caret);
+        const detail = repairNode('div', 'work-details work-stack');
+        detail.id = toggle.id + '-details';
+        detail.hidden = this.expanded !== name;
+        const expand = () => {
+            this.expanded = detail.hidden ? name : null;
+            for (const other of repairElement('brokenList').querySelectorAll('.issue-header')) {
+                const open = other === toggle && this.expanded === name;
+                other.setAttribute('aria-expanded', String(open));
+                other.nextElementSibling.hidden = !open;
+            }
+            if (!detail.hidden && !detail.childElementCount) this.issueDetails(detail, h, status);
+            this.updateControls();
+        };
+        toggle.addEventListener('click', expand);
+        if (!detail.hidden) this.issueDetails(detail, h, status);
+        item.append(toggle, detail);
+        return item;
+    }
+
+    issueDetails(detail, h, status) {
+        const files = h.broken_files || [];
+        const canReplace = this.replaceable(h);
+        let guidance = 'Recheck this entry to update its file health.';
+        if (status === 'broken') guidance = canReplace ?
+            'Recheck before requesting a replacement. A recheck alone leaves files in place.' :
+            'No linked Arr file is available for replacement. Run a check by media ID to look up the Arr files.';
+        if (status === 'stale') guidance = 'This check is out of date. Recheck the entry before acting on earlier results.';
+        if (status === 'repairing') guidance = 'A check is in progress. Previous results may change.';
+        if (status === 'healthy') guidance = 'The latest entry check passed.';
+        detail.append(repairNode('p', '', guidance));
+        if (h.failure_reason || h.dirty_reason) {
+            detail.append(repairNode('p', 'work-muted', h.dirty_reason || h.failure_reason));
+        }
+        for (const file of files) {
+            const row = repairNode('div', 'issue-file');
+            row.append(repairNode('strong', '', file.file_name || 'Unnamed file'));
+            const facts = [file.size && this.formatBytes(file.size), file.arr_name,
+                file.media_id && 'Media ID ' + file.media_id, file.episode_id && 'Episode ID ' + file.episode_id,
+                file.arr_file_id && 'File ID ' + file.arr_file_id].filter(Boolean);
+            if (facts.length) row.append(repairNode('p', 'work-muted', facts.join(' · ')));
+            if (file.reason && file.reason !== h.failure_reason) row.append(repairNode('p', '', file.reason));
+            detail.append(row);
+        }
+        const actions = repairNode('div', 'app-actions');
+        const check = repairAction('Recheck entry', () => this.recheckOne(h), 'app-button app-primary');
+        check.id = detail.id + '-check';
+        check.dataset.needsIdle = '';
+        if (status !== 'repairing') actions.append(check);
+        if (canReplace) {
+            const review = repairAction('Review replacement', () => this.reviewReplacement([h]));
+            review.dataset.needsIdle = '';
+            actions.append(review);
+        } else if (status === 'broken') {
+            const media = repairAction('Check by media ID', () => this.openRunModal('media'));
+            media.dataset.needsIdle = '';
+            actions.append(media);
+        }
+        if (h.protocol === 'nzb' && status === 'broken') {
+            actions.append(repairAction('Find PAR2 files', () => {
+                this.recoveryQuery = h.entry_name;
+                window.location.hash = 'par2';
+            }));
+        }
+        detail.append(actions);
+    }
+
+    async recheckOne(h) {
+        const name = h.entry_name;
+        if (!name || this.pending.has(name)) return;
+        this.pending.add(name);
+        this.showPage(this.page, true);
+        const endpoint = this.api + '/repair/health/' + encodeURIComponent(name);
+        try {
+            // A successful POST only acknowledges the check. Read the stored
+            // result until this entry actually finishes, separately from sweeps.
+            await this.post(endpoint + '/check');
+            for (let attempt = 0; attempt < 30; attempt++) {
+                await new Promise(resolve => setTimeout(resolve, 2000));
+                const state = await this.fetchJSON(endpoint);
+                if (state.status !== 'repairing' && (state.last_checked_at !== h.last_checked_at ||
+                    state.status !== h.status || state.dirty !== h.dirty)) {
+                    const status = this.checkStatus(state, false);
+                    this.toast(`Latest check · ${healthNames[status] || 'Unknown'}`,
+                        status === 'healthy' ? 'success' : 'info');
+                    return;
+                }
+            }
+            this.toast('The check is still pending. Refresh to see the latest result.', 'info');
+        } catch (e) {
+            this.toast('Could not confirm the entry check. ' + e.message, 'error');
+        } finally {
+            this.pending.delete(name);
+            this.updateControls();
+            this.loadStatus();
+            if (this.section === 'attention') this.loadBroken();
+        }
+    }
+
+    reviewReplacement(entries) {
+        if (this.replacing || !entries.length || entries.some(h => !this.entries.includes(h) || !this.replaceable(h))) return;
+        const $ = repairElement;
+        this.review = entries;
+        $('replacementTitle').textContent = entries.length === 1 ? 'Review replacement' : `Replace files in ${entries.length} entries?`;
+        $('replacementTargets').replaceChildren(...entries.map(h => {
+            const row = repairNode('li', '', h.entry_name);
+            for (const file of h.broken_files) {
+                if (!file.arr_name || !file.arr_file_id) continue;
+                row.append(repairNode('p', 'work-muted', file.arr_name + ' · ' + file.file_name));
+            }
+            return row;
+        }));
+        $('replacementError').hidden = true;
+        $('replacementDialog').showModal();
+    }
+
+    matchesReview(current) {
+        if (!Array.isArray(current) || !this.review?.length) return false;
+        const byName = new Map(current.map(h => [h.entry_name, h]));
+        return this.review.every(before => {
+            const now = byName.get(before.entry_name);
+            return now && this.replaceable(now) && now.owner_info_hash === before.owner_info_hash &&
+                now.last_checked_at === before.last_checked_at && now.fingerprint === before.fingerprint &&
+                JSON.stringify(now.broken_files) === JSON.stringify(before.broken_files);
+        });
+    }
+
+    async replaceEntries() {
+        const $ = repairElement;
+        const dialog = $('replacementDialog');
+        if (!dialog.open || this.replacing || !this.review?.length) return;
+        this.replacing = true;
+        this.updateControls();
+        try {
+            if (this.review.some(h => !this.entries.includes(h) || !this.replaceable(h))) {
+                throw new Error('The check results changed. Close this review and refresh before trying again.');
+            }
+            const names = this.review.map(h => h.entry_name);
+            const review = this.review;
+            // This API accepts names. Abort if another check has changed the
+            // files, ownership, or Arr associations since the operator reviewed them.
+            const current = await this.fetchJSON(this.api + '/repair/health?status=broken');
+            if (!dialog.open || this.review !== review) return;
+            if (this.latestStatus.active_run || this.statusFailed || !this.matchesReview(current)) {
+                throw new Error('The files or their Arr links changed. Close this review and refresh before trying again.');
+            }
+            await this.post(this.api + '/repair/fix', {names});
+            dialog.close();
+            this.toast('Replacement requested. Check run history for the outcome.', 'info');
+            await this.loadStatus();
+            await this.loadBroken();
+        } catch (error) {
+            this.dialogError('replacementError', error.message);
+        } finally {
+            this.replacing = false;
+            this.updateControls();
+        }
+    }
+
+    dialogError(id, message) {
+        const error = repairElement(id);
+        error.textContent = message;
+        error.hidden = false;
+    }
+
+    openRunModal(scope = 'library') {
+        const $ = repairElement;
+        $('runRepairForm').reset();
+        $('checkScope').value = scope;
+        $('runProtocol').value = this.config?.skip_nzb_repair ? 'torrent' : 'all';
+        $('runAutoRepair').checked = false;
+        $('runError').hidden = true;
+        this.updateScope();
+        $('runRepairModal').showModal();
+    }
+
+    updateScope() {
+        const $ = repairElement;
+        const media = $('checkScope').value === 'media';
+        $('mediaScope').hidden = $('mediaScope').disabled = !media;
+        $('libraryScope').hidden = $('libraryScope').disabled = media;
+        $('runUnrestrictLink').disabled = $('runProtocol').value === 'nzb';
+        if (media && $('recheckArr').options.length === 1) this.loadArrs();
+        const replace = $('runAutoRepair').checked;
+        $('runEffect').classList.toggle('warn', replace);
+        $('runEffect').textContent = replace ?
+            'Arr can delete broken files in this scope and search for new releases. A replacement is not guaranteed.' :
+            'Check file health only. Existing files stay in place.';
+        $('runRepairSubmitBtn').classList.toggle('app-primary', !replace);
+        $('runRepairSubmitBtn').classList.toggle('work-danger', replace);
+        $('runRepairSubmitBtn').textContent = replace ? 'Check and request replacements' : 'Start check';
+    }
+
+    async loadArrs() {
+        if (this.arrLoading) return;
+        this.arrLoading = true;
+        try {
+            const arrs = await this.fetchJSON(this.api + '/arrs');
+            const select = repairElement('recheckArr');
+            for (const a of arrs || []) if (a?.name) select.add(new Option(a.name, a.name));
+        } catch {
+            this.dialogError('runError', 'Could not load Arr services. Automatic matching is still available.');
+        } finally { this.arrLoading = false; }
+    }
+
+    runRequest() {
+        const $ = repairElement;
+        const replace = $('runAutoRepair').checked;
+        if ($('checkScope').value === 'media') {
+            const id = $('recheckMediaId').value.trim();
+            if (!id) throw new Error('Enter a media ID.');
+            return ['/repair/recheck/media', {arr: $('recheckArr').value, media_id: id, fix: replace}];
+        }
+        const protocol = $('runProtocol').value;
+        return ['/repair/run', {
+            auto_repair: replace, protocol, ignore_last_checked: $('runIgnoreLastChecked').checked,
+            unrestrict_link: protocol !== 'nzb' && $('runUnrestrictLink').checked
+        }];
+    }
+
+    async runNow() {
+        if (this.starting) return;
+        this.starting = true;
+        this.updateControls();
+        try {
+            const [path, body] = this.runRequest();
+            await this.post(this.api + path, body);
+            repairElement('runRepairModal').close();
+            this.toast('Check started. Review run history for results.', 'info');
+            await this.loadStatus();
+            if (!this.latestStatus.active_run) this.loadBroken();
+        } catch (e) {
+            this.dialogError('runError', e.message);
+        } finally {
+            this.starting = false;
+            this.updateControls();
+        }
+    }
+
+    async stopRun() {
+        const button = repairElement('stopRunBtn');
+        button.disabled = true;
+        try {
+            await this.post(this.api + '/repair/stop');
+            this.toast('Stop requested.', 'info');
+            await this.loadStatus();
+        } catch (e) {
+            this.toast('Could not stop this run. ' + e.message, 'error');
+            button.disabled = false;
+        }
+    }
+
+    openClearStateModal() {
+        const $ = repairElement;
+        $('clearStateError').hidden = true;
+        $('clearStateOptions').replaceChildren(...Object.entries(healthNames).map(([key, label]) => {
+            const field = repairNode('label', 'work-check');
+            const input = repairNode('input');
+            input.type = 'checkbox';
+            input.name = 'repair_state';
+            input.value = key;
+            field.append(input, document.createTextNode(`${label} (${this.latestStatus.health_counts?.[key] || 0})`));
+            return field;
+        }));
+        $('clearStateModal').showModal();
+    }
+
+    async clearState() {
+        const button = repairElement('clearStateSubmitBtn');
+        const statuses = new FormData(repairElement('clearStateForm')).getAll('repair_state');
+        if (!statuses.length) return this.dialogError('clearStateError', 'Choose at least one status.');
+        button.disabled = true;
+        try {
+            const res = await this.post(this.api + '/repair/clear-state', {statuses});
+            const result = await res.json();
+            repairElement('clearStateModal').close();
+            this.toast('Saved results cleared · ' + result.cleared, 'success');
+            await this.loadStatus();
+        } catch (error) {
+            this.dialogError('clearStateError', error.message);
+        } finally { button.disabled = false; }
+    }
+
+    async clearHistory() {
+        if (!window.confirm('Clear all finished runs from history? Saved health checks and active runs will stay in place.')) return;
+        try {
+            const res = await fetch(this.api + '/repair/runs', {method: 'DELETE'});
+            if (!res.ok) throw new Error();
+            await this.loadHistory();
+        } catch {
+            this.toast('Could not clear run history.', 'error');
+        }
+    }
+
+    async loadHistory() {
+        const revision = ++this.historyRevision;
+        const list = repairElement('runList');
+        if (!list.childElementCount) list.append(repairNode('p', 'work-empty', 'Loading run history…'));
+        try {
+            const runs = await this.fetchJSON(this.api + '/repair/runs');
+            if (revision !== this.historyRevision) return;
+            list.replaceChildren();
+            if (!runs?.length) list.append(repairNode('p', 'work-empty', 'No runs recorded yet.'));
+            for (const run of runs || []) {
+                const row = repairNode('details', 'work-row history-row');
+                const summary = repairNode('summary');
+                const title = run.source?.startsWith('fix-broken') ? 'Replacement' :
+                    run.trigger === 'scheduled' ? 'Scheduled check' : 'Manual check';
+                const stats = run.stats || {};
+                const duration = repairTime(run.completed_at) ? this.formatDuration(Date.parse(run.completed_at) - Date.parse(run.started_at)) : '';
+                const label = repairNode('span', '', title);
+                label.append(repairNode('span', 'work-muted', [repairTime(run.started_at), duration, `${stats.probed || 0} checked`,
+                    `${stats.broken || 0} broken`, `${stats.repaired || 0} repaired`].filter(Boolean).join(' · ')));
+                const badge = repairNode('span', 'work-tag', run.status || 'Unknown');
+                badge.dataset.tone = ({completed:'good', failed:'bad', cancelled:'warn', running:'busy'})[run.status] || '';
+                summary.append(label, badge);
+                const extra = repairNode('div', 'repair-metrics');
+                this.renderRunStats(extra, stats);
+                row.append(summary, extra, repairNode('p', 'work-muted', [run.source, run.id].filter(Boolean).join(' · ')));
+                if (run.error || run.cancel_reason) row.append(repairNode('p', 'work-danger', run.error || run.cancel_reason));
+                list.append(row);
+            }
+        } catch {
+            if (revision === this.historyRevision) list.replaceChildren(repairNode('p', 'work-empty', 'Run history unavailable. Try refreshing.'));
+        }
+    }
+
+    renderRunStats(container, stats) {
+        const fields = {candidates:'Candidates', skipped_fresh:'Skipped', probed:'Checked', healthy:'Healthy',
+            broken:'Broken', unknown:'Unknown', repaired:'Repaired', cleared:'Cleared', repair_failed:'Repair failed', repair_pending:'Pending'};
+        container.replaceChildren(...Object.entries(fields).map(([key, label]) =>
+            repairNode('span', '', `${label} · ${stats[key] || 0}`)));
+    }
+
+    async post(url, data) {
+        const options = {method: 'POST'};
+        if (data) {
+            options.headers = {'Content-Type': 'application/json'};
+            options.body = JSON.stringify(data);
+        }
+        const response = await fetch(url, options);
+        if (!response.ok) throw new Error((await response.text()).slice(0, 500) || 'Request failed (HTTP ' + response.status + ').');
+        return response;
+    }
+
+    toast(message, type = 'info') {
+        const feedback = repairElement('repairFeedback');
+        feedback.textContent = message;
+        feedback.classList.toggle('warn', type === 'error');
+        feedback.hidden = false;
     }
 
     async loadCleanup() {
         const list = document.getElementById('cleanupWorkList');
         if (!list) return;
+        const revision = this.cleanupRevision = (this.cleanupRevision || 0) + 1;
         try {
             const data = await this.fetchJSON(`${this.api}/cleanup/workflows`);
+            if (this.cleanupRevision !== revision) return;
             document.getElementById('cleanupStatus').textContent = data.total ? `${data.total} cleanup item(s) retained` : 'No pending cleanup.';
             list.replaceChildren();
             for (const item of data.active || []) {
                 const row = document.createElement('div');
-                row.className = 'bg-base-200 rounded-lg p-3 space-y-2';
+                row.className = 'work-row recovery-row';
                 const title = document.createElement('p');
                 title.className = 'font-medium break-all';
                 title.textContent = item.name || item.key;
@@ -75,7 +659,7 @@ class RepairManager {
                 row.append(title, detail, path);
                 for (const action of ['retry', 'reconcile']) {
                     const button = document.createElement('button');
-                    button.className = 'btn btn-sm btn-outline mr-2';
+                    button.className = 'app-button';
                     button.textContent = action === 'retry' ? 'Retry saved cleanup' : 'Reconcile verified leftovers';
                     button.disabled = item.state === 'running';
                     button.addEventListener('click', () => this.resolveCleanup(item, action, button));
@@ -85,12 +669,15 @@ class RepairManager {
             }
             const history = document.getElementById('cleanupHistory');
             history.replaceChildren();
+            if (!data.history?.length) history.textContent = 'No recent checkpoints.';
             for (const item of data.history || []) {
                 const line = document.createElement('p');
                 line.textContent = `${item.key} · ${item.state} · ${item.decisions?.length || 0} operator decision(s)`;
                 history.append(line);
             }
         } catch (error) {
+            if (this.cleanupRevision !== revision) return;
+            list.replaceChildren();
             document.getElementById('cleanupStatus').textContent = `Cleanup status unavailable: ${error.message}`;
         }
     }
@@ -99,7 +686,7 @@ class RepairManager {
         const message = action === 'retry'
             ? 'Retry this item using its original cleanup policy and safeguards?'
             : 'Verify the saved provider IDs and reconcile absent outputs or empty owned staging folders? Existing media and uncertain provider transfers remain protected.';
-        if (!window.confirm(message)) return;
+        if (!window.confirm((item.name || item.key) + '\n\n' + message)) return;
         button.disabled = true;
         const bytes = new Uint8Array(16);
         if (!globalThis.crypto?.getRandomValues) { this.toast("Recovery actions require browser cryptographic support.", "error"); button.disabled = false; return; }
@@ -119,710 +706,14 @@ class RepairManager {
         } catch (error) { this.toast(error.message, 'error'); }
         await this.loadCleanup();
     }
-    async loadRepairConfig() {
-        try {
-            this.repairConfig = await this.fetchJSON(`${this.api}/repair/config`) || {};
-        } catch (e) {
-            console.error('Failed to load repair config', e);
-            this.repairConfig = {};
-        }
-    }
-
-    openRunModal() {
-        const modal = document.getElementById('runRepairModal');
-        if (!modal) return;
-        const ignore = document.getElementById('runIgnoreLastChecked');
-        const autoRepair = document.getElementById('runAutoRepair');
-        const unrestrictLink = document.getElementById('runUnrestrictLink');
-        if (ignore) ignore.checked = false;
-        if (autoRepair) autoRepair.checked = !!this.repairConfig.auto_repair;
-        if (unrestrictLink) unrestrictLink.checked = false;
-        const defaultProtocol = this.repairConfig.skip_nzb_repair ? 'torrent' : 'all';
-        const protocol = document.querySelector(`input[name="runProtocol"][value="${defaultProtocol}"]`)
-            || document.getElementById('runProtocolAll');
-        if (protocol) protocol.checked = true;
-        if (typeof modal.showModal === 'function') {
-            modal.showModal();
-        } else {
-            modal.setAttribute('open', '');
-        }
-    }
-
-    openClearStateModal() {
-        const modal = document.getElementById('clearStateModal');
-        if (!modal) return;
-        document.getElementById('clearStateError')?.classList.add('hidden');
-        document.querySelectorAll('input[name="repair_state"]').forEach((input) => {
-            input.checked = false;
-        });
-        this.updateClearStateCounts(this.latestStatus.health_counts || {});
-        if (typeof modal.showModal === 'function') {
-            modal.showModal();
-        } else {
-            modal.setAttribute('open', '');
-        }
-    }
-
-    openBrokenModal() {
-        const modal = document.getElementById('brokenModal');
-        if (!modal) return;
-        // Fetch fresh data on every open.
-        this.loadBroken();
-        if (typeof modal.showModal === 'function') {
-            modal.showModal();
-        } else {
-            modal.setAttribute('open', '');
-        }
-    }
-
-    isBrokenModalOpen() {
-        const modal = document.getElementById('brokenModal');
-        return !!(modal && modal.open);
-    }
-
-    updateBrokenCount(n) {
-        const badge = document.getElementById('brokenCountBadge');
-        if (badge) {
-            badge.textContent = n;
-            badge.classList.toggle('hidden', n === 0);
-        }
-        const modalCount = document.getElementById('brokenModalCount');
-        if (modalCount) modalCount.textContent = n;
-    }
-
-    async loadArrs() {
-        try {
-            const arrs = await this.fetchJSON(`${this.api}/arrs`);
-            const sel = document.getElementById('recheckArr');
-            if (!sel) return;
-            const placeholder = sel.querySelector('option[value=""]');
-            sel.innerHTML = '';
-            if (placeholder) sel.appendChild(placeholder);
-            for (const a of arrs || []) {
-                if (!a || !a.name) continue;
-                const opt = document.createElement('option');
-                opt.value = a.name;
-                opt.textContent = a.name;
-                sel.appendChild(opt);
-            }
-        } catch (e) {
-            console.error('Failed to load arrs', e);
-        }
-    }
-
-    async recheckMedia() {
-        const $ = (id) => document.getElementById(id);
-        const mediaId = $('recheckMediaId').value.trim();
-        if (!mediaId) {
-            this.toast('Media id is required', 'warning');
-            return;
-        }
-        const body = {
-            arr: $('recheckArr').value,
-            media_id: mediaId,
-            fix: $('recheckFix').checked,
-        };
-        const btn = $('recheckMediaBtn');
-        const out = $('recheckMediaResult');
-        btn.disabled = true;
-        out.classList.add('hidden');
-        out.textContent = '';
-        try {
-            const res = await fetch(`${this.api}/repair/recheck/media`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(body),
-            });
-            const text = await res.text();
-            let data = null;
-            try {
-                data = text ? JSON.parse(text) : null;
-            } catch { /* leave null */
-            }
-            if (!res.ok) {
-                const msg = (data && (data.error || data.message)) || text || `HTTP ${res.status}`;
-                throw new Error(msg);
-            }
-            // Server kicks the recheck off in the background and returns a
-            // run record immediately. Reload so the dashboard reflects the
-            // new active run; status polling takes it from there.
-            this.toast('Recheck started', 'success');
-            window.location.reload();
-        } catch (e) {
-            out.classList.remove('hidden');
-            out.innerHTML = `<span class="text-error">Recheck failed: ${this.escape(e.message)}</span>`;
-            btn.disabled = false;
-        }
-    }
-
-    renderRecheckResult(container, run) {
-        if (!container) return;
-        if (!run) {
-            container.classList.add('hidden');
-            return;
-        }
-        container.classList.remove('hidden');
-        const stats = run.stats || {};
-        const status = run.status || 'unknown';
-        const cls = {
-            running: 'badge-info',
-            completed: 'badge-success',
-            failed: 'badge-error',
-            cancelled: 'badge-warning',
-        }[status] || 'badge-ghost';
-        container.innerHTML = `
-            <div class="flex flex-wrap gap-3 items-center">
-                <span class="badge ${cls}">${this.escape(status)}</span>
-                <span class="font-mono text-xs">${this.escape(run.id || '')}</span>
-                ${run.source ? `<span class="opacity-70 text-xs">${this.escape(run.source)}</span>` : ''}
-            </div>
-            <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 mt-3 text-xs">
-                <div>Candidates: <strong>${stats.candidates ?? 0}</strong></div>
-                <div>Probed: <strong>${stats.probed ?? 0}</strong></div>
-                <div class="${stats.broken ? 'text-error' : ''}">Broken: <strong>${stats.broken ?? 0}</strong></div>
-                <div class="${stats.healthy ? 'text-success' : ''}">Healthy: <strong>${stats.healthy ?? 0}</strong></div>
-                <div class="${stats.repaired ? 'text-success' : ''}">Repaired: <strong>${stats.repaired ?? 0}</strong></div>
-                <div class="${stats.repair_failed ? 'text-error' : ''}">Repair fail: <strong>${stats.repair_failed ?? 0}</strong></div>
-            </div>
-            ${run.error ? `<div class="mt-2 text-error text-xs">${this.escape(run.error)}</div>` : ''}
-        `;
-    }
-
-    escape(s) {
-        const div = document.createElement('div');
-        div.textContent = s == null ? '' : String(s);
-        return div.innerHTML;
-    }
-
-    async runNow() {
-        const btn = document.getElementById('runRepairSubmitBtn');
-        if (btn) btn.disabled = true;
-        try {
-            const ignoreLastChecked = !!document.getElementById('runIgnoreLastChecked')?.checked;
-            const autoRepair = !!document.getElementById('runAutoRepair')?.checked;
-            const unrestrictLink = !!document.getElementById('runUnrestrictLink')?.checked;
-            const protocol = document.querySelector('input[name="runProtocol"]:checked')?.value || 'all';
-            const res = await fetch(`${this.api}/repair/run`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    ignore_last_checked: ignoreLastChecked,
-                    auto_repair: autoRepair,
-                    unrestrict_link: unrestrictLink,
-                    protocol,
-                }),
-            });
-            if (!res.ok) {
-                const txt = await res.text();
-                throw new Error(txt || `HTTP ${res.status}`);
-            }
-            document.getElementById('runRepairModal')?.close?.();
-            this.toast(ignoreLastChecked ? 'Sweep started, including freshly checked entries' : 'Sweep started', 'success');
-            await this.loadStatus();
-        } catch (e) {
-            this.toast(`Run failed: ${e.message}`, 'error');
-        } finally {
-            if (btn) btn.disabled = false;
-        }
-    }
-
-    async fixBroken() {
-        if (!confirm('Send delete + re-search for every currently broken entry to its Arr?')) return;
-        const btn = document.getElementById('fixBrokenBtn');
-        if (btn) btn.disabled = true;
-        try {
-            const res = await fetch(`${this.api}/repair/fix`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({}),
-            });
-            const text = await res.text();
-            if (!res.ok) throw new Error(text || `HTTP ${res.status}`);
-            this.toast('Fix-broken started', 'success');
-            window.location.reload();
-        } catch (e) {
-            this.toast(`Fix failed: ${e.message}`, 'error');
-            if (btn) btn.disabled = false;
-        }
-    }
-
-    async clearState() {
-        const selected = [...document.querySelectorAll('input[name="repair_state"]:checked')]
-            .map((input) => input.value);
-        const error = document.getElementById('clearStateError');
-        if (!selected.length) {
-            if (error) {
-                error.textContent = 'Select at least one state.';
-                error.classList.remove('hidden');
-            }
-            return;
-        }
-
-        const btn = document.getElementById('clearStateSubmitBtn');
-        if (btn) btn.disabled = true;
-        try {
-            const res = await fetch(`${this.api}/repair/clear-state`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({statuses: selected}),
-            });
-            const text = await res.text();
-            let data = null;
-            try {
-                data = text ? JSON.parse(text) : null;
-            } catch { /* leave null */
-            }
-            if (!res.ok) throw new Error((data && (data.error || data.message)) || text || `HTTP ${res.status}`);
-            document.getElementById('clearStateModal')?.close?.();
-            this.toast(`Cleared ${data?.cleared ?? 0} repair state entr${data?.cleared === 1 ? 'y' : 'ies'}`, 'success');
-            await Promise.all([this.loadStatus(), this.loadBroken()]);
-        } catch (e) {
-            this.toast(`Clear failed: ${e.message}`, 'error');
-            if (error) {
-                error.textContent = e.message;
-                error.classList.remove('hidden');
-            }
-        } finally {
-            if (btn) btn.disabled = false;
-        }
-    }
-
-    async stopRun() {
-        try {
-            const res = await fetch(`${this.api}/repair/stop`, {method: 'POST'});
-            if (!res.ok) {
-                const txt = await res.text();
-                throw new Error(txt || `HTTP ${res.status}`);
-            }
-            this.toast('Stop requested', 'info');
-            await this.loadStatus();
-        } catch (e) {
-            this.toast(`Stop failed: ${e.message}`, 'error');
-        }
-    }
-
-    async clearHistory() {
-        if (!confirm('Clear all run history?')) return;
-        try {
-            const res = await fetch(`${this.api}/repair/runs`, {method: 'DELETE'});
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            await this.loadHistory();
-        } catch (e) {
-            this.toast(`Clear failed: ${e.message}`, 'error');
-        }
-    }
-
-    async loadStatus() {
-        try {
-            const status = await this.fetchJSON(`${this.api}/repair/status`);
-            this.renderStatus(status || {});
-            this.scheduleStatusPoll(status);
-        } catch (e) {
-            console.error('Failed to load status', e);
-        }
-    }
-
-    scheduleStatusPoll(status) {
-        const isRunning = !!(status && status.active_run);
-        const wasRunning = this.wasRunning === true;
-        this.wasRunning = isRunning;
-        // Run ended → refresh history. Only refetch the broken modal contents
-        // when it's actually open; the count badge is already updated from
-        // status.health_counts on every poll.
-        if (wasRunning && !isRunning) {
-            this.loadHistory();
-            if (this.isBrokenModalOpen()) this.loadBroken();
-        }
-        if (this.statusTimer) {
-            clearTimeout(this.statusTimer);
-            this.statusTimer = null;
-        }
-        const delay = isRunning ? 2000 : 15000;
-        this.statusTimer = setTimeout(() => this.loadStatus(), delay);
-    }
-
-    renderStatus(status) {
-        this.latestStatus = status || {};
-        const line = document.getElementById('repairStatusLine');
-        const stop = document.getElementById('stopRunBtn');
-        const run = document.getElementById('runNowBtn');
-        const panel = document.getElementById('activeRunPanel');
-        const grid = document.getElementById('healthCountsGrid');
-
-        if (!status.enabled) {
-            line.textContent = 'Repair is disabled. Enable it in Settings → Repair, or click "Run now" for a one-off check.';
-        } else {
-            const next = status.next_run_at ? new Date(status.next_run_at).toLocaleString() : 'unknown';
-            line.textContent = `Repair enabled · next scheduled run: ${next}`;
-        }
-
-        const brokenCount = (status.health_counts || {}).broken || 0;
-        this.updateBrokenCount(brokenCount);
-        const fix = document.getElementById('fixBrokenBtn');
-        if (fix) fix.disabled = !!status.active_run || brokenCount === 0;
-        const clear = document.getElementById('clearStateBtn');
-        if (clear) clear.disabled = !!status.active_run;
-        const view = document.getElementById('viewBrokenBtn');
-        if (view) view.disabled = brokenCount === 0;
-        this.updateClearStateCounts(status.health_counts || {});
-
-        if (status.active_run) {
-            stop.disabled = false;
-            run.disabled = true;
-            panel.classList.remove('hidden');
-            this.activeRunId = status.active_run.id;
-            document.getElementById('activeRunStage').textContent = status.active_run.stage || 'running';
-            document.getElementById('activeRunIdText').textContent = status.active_run.id || '-';
-            document.getElementById('activeRunStarted').textContent = status.active_run.started_at
-                ? new Date(status.active_run.started_at).toLocaleString()
-                : '-';
-            this.renderRunStats(document.getElementById('activeRunStats'), status.active_run.stats || {});
-        } else {
-            stop.disabled = true;
-            run.disabled = false;
-            panel.classList.add('hidden');
-            this.activeRunId = null;
-            document.getElementById('activeRunStage').textContent = '-';
-            document.getElementById('activeRunIdText').textContent = '-';
-            document.getElementById('activeRunStarted').textContent = '-';
-        }
-
-        const counts = status.health_counts || {};
-        const order = ['healthy', 'broken', 'repairing', 'stale', 'unknown', 'unsupported'];
-        grid.innerHTML = '';
-        for (const key of order) {
-            const n = counts[key] || 0;
-            const card = document.createElement('div');
-            card.className = 'stat bg-base-200 rounded-box p-3';
-            card.innerHTML = `
-                <div class="stat-title text-xs capitalize">${key}</div>
-                <div class="stat-value text-lg ${this.healthColor(key)}">${n}</div>
-            `;
-            grid.appendChild(card);
-        }
-    }
-
-    updateClearStateCounts(counts) {
-        document.querySelectorAll('[data-clear-state-count]').forEach((el) => {
-            const status = el.getAttribute('data-clear-state-count');
-            el.textContent = counts?.[status] || 0;
-        });
-    }
-
-    renderRunStats(container, stats) {
-        if (!container) return;
-        const fields = [
-            ['candidates', 'Candidates'],
-            ['skipped_fresh', 'Skipped'],
-            ['probed', 'Probed'],
-            ['healthy', 'Healthy'],
-            ['broken', 'Broken'],
-            ['repaired', 'Repaired'],
-            ['cleared', 'Cleared'],
-            ['repair_failed', 'Repair fail'],
-        ];
-        container.innerHTML = '';
-        for (const [k, label] of fields) {
-            const el = document.createElement('div');
-            el.className = 'bg-base-100 rounded p-2';
-            el.innerHTML = `<div class="text-[10px] opacity-60 uppercase">${label}</div><div class="font-mono">${stats[k] || 0}</div>`;
-            container.appendChild(el);
-        }
-    }
-
-    healthColor(status) {
-        switch (status) {
-            case 'healthy':
-                return 'text-success';
-            case 'broken':
-                return 'text-error';
-            case 'repairing':
-                return 'text-info';
-            case 'stale':
-                return 'text-warning';
-            case 'unsupported':
-                return 'text-base-content/60';
-            default:
-                return '';
-        }
-    }
-
-    async loadHistory() {
-        try {
-            const runs = await this.fetchJSON(`${this.api}/repair/runs`);
-            this.renderHistory(runs || []);
-        } catch (e) {
-            console.error('Failed to load history', e);
-        }
-    }
-
-    async loadBroken() {
-        try {
-            const list = await this.fetchJSON(`${this.api}/repair/health?status=broken`);
-            this.renderBroken(list || []);
-        } catch (e) {
-            console.error('Failed to load broken entries', e);
-        }
-    }
-
-    renderBroken(entries) {
-        this.updateBrokenCount(entries.length);
-
-        // Sort: most recently failed first, then by name.
-        entries.sort((a, b) => {
-            const ta = a.last_failed_at ? new Date(a.last_failed_at).getTime() : 0;
-            const tb = b.last_failed_at ? new Date(b.last_failed_at).getTime() : 0;
-            if (ta !== tb) return tb - ta;
-            return (a.entry_name || '').localeCompare(b.entry_name || '');
-        });
-
-        this.brokenState.items = entries;
-        // Clamp current page so a shrinking list doesn't strand the user on an empty page.
-        const totalPages = Math.max(1, Math.ceil(entries.length / this.brokenState.pageSize));
-        if (this.brokenState.page > totalPages) this.brokenState.page = totalPages;
-        if (this.brokenState.page < 1) this.brokenState.page = 1;
-        this.renderBrokenPage();
-    }
-
-    renderBrokenPage() {
-        const tbody = document.getElementById('brokenTableBody');
-        const empty = document.getElementById('noBrokenMessage');
-        if (!tbody) return;
-        tbody.innerHTML = '';
-
-        const {items, page, pageSize} = this.brokenState;
-        if (!items.length) {
-            empty?.classList.remove('hidden');
-            this.renderBrokenPagination();
-            return;
-        }
-        empty?.classList.add('hidden');
-
-        const start = (page - 1) * pageSize;
-        const slice = items.slice(start, start + pageSize);
-
-        for (const h of slice) {
-            const rowId = `broken-row-${this.slug(h.entry_name)}`;
-            const fileCount = h.file_count ?? 0;
-            const brokenCount = h.broken_count ?? (h.broken_files?.length ?? 0);
-            const lastChecked = h.last_checked_at ? new Date(h.last_checked_at).toLocaleString() : '-';
-            const lastRepair = h.last_repair_at ? new Date(h.last_repair_at).toLocaleString() : '-';
-            const reason = h.failure_reason || '-';
-
-            const tr = document.createElement('tr');
-            tr.className = 'cursor-pointer hover:bg-base-200';
-            tr.innerHTML = `
-                <td class="w-8">
-                    <i class="bi bi-chevron-right transition-transform" id="${rowId}-caret"></i>
-                </td>
-                <td class="font-mono text-sm break-all">${this.escape(h.entry_name)}</td>
-                <td><span class="badge badge-ghost badge-sm">${this.escape(h.protocol || 'unknown')}</span></td>
-                <td>${fileCount}</td>
-                <td class="text-error font-medium">${brokenCount}</td>
-                <td class="text-xs">${this.escape(reason)}</td>
-                <td class="text-xs">${lastChecked}</td>
-                <td class="text-xs">${lastRepair}</td>
-                <td class="text-right whitespace-nowrap">
-					<button class="btn btn-xs btn-outline" data-action="recheck" aria-label="Recheck entry">
-                        <i class="bi bi-search-heart"></i>
-                    </button>
-					<button class="btn btn-xs btn-error btn-outline" data-action="fix" aria-label="Fix entry">
-                        <i class="bi bi-bandaid"></i>
-                    </button>
-                </td>
-            `;
-            tbody.appendChild(tr);
-
-            const detail = document.createElement('tr');
-            detail.id = rowId;
-            detail.className = 'hidden';
-            detail.innerHTML = `
-                <td colspan="9" class="bg-base-200/40 p-0">
-                    <div class="p-4 space-y-2">
-                        ${this.renderBrokenFiles(h.broken_files || [])}
-                    </div>
-                </td>
-            `;
-            tbody.appendChild(detail);
-
-            tr.addEventListener('click', (ev) => {
-                if (ev.target.closest('[data-action]')) return;
-                const hidden = detail.classList.toggle('hidden');
-                const caret = document.getElementById(`${rowId}-caret`);
-                if (caret) caret.style.transform = hidden ? '' : 'rotate(90deg)';
-            });
-            tr.querySelector('[data-action="recheck"]')?.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                this.recheckOne(h.entry_name);
-            });
-            tr.querySelector('[data-action="fix"]')?.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                this.fixOne(h.entry_name);
-            });
-        }
-        this.renderBrokenPagination();
-    }
-
-    renderBrokenPagination() {
-        const bar = document.getElementById('brokenPaginationBar');
-        const info = document.getElementById('brokenPaginationInfo');
-        const controls = document.getElementById('brokenPaginationControls');
-        if (!bar || !info || !controls) return;
-
-        const {items, page, pageSize} = this.brokenState;
-        const total = items.length;
-        if (total === 0) {
-            bar.classList.add('hidden');
-            return;
-        }
-        bar.classList.remove('hidden');
-
-        const totalPages = Math.max(1, Math.ceil(total / pageSize));
-        const start = (page - 1) * pageSize + 1;
-        const end = Math.min(start + pageSize - 1, total);
-        info.textContent = `Showing ${start}-${end} of ${total}`;
-
-        if (totalPages <= 1) {
-            controls.innerHTML = '';
-            return;
-        }
-
-		let html = `<button class="join-item btn btn-sm ${page === 1 ? 'btn-disabled' : ''}"
-							data-page="${page - 1}" ${page === 1 ? 'disabled' : ''}>«</button>`;
-        for (let i = 1; i <= totalPages; i++) {
-            if (i === 1 || i === totalPages || (i >= page - 2 && i <= page + 2)) {
-				html += `<button class="join-item btn btn-sm ${i === page ? 'btn-active' : ''}"
-								data-page="${i}">${i}</button>`;
-            } else if (i === page - 3 || i === page + 3) {
-                html += `<button class="join-item btn btn-sm btn-disabled">…</button>`;
-            }
-        }
-		html += `<button class="join-item btn btn-sm ${page === totalPages ? 'btn-disabled' : ''}"
-						 data-page="${page + 1}" ${page === totalPages ? 'disabled' : ''}>»</button>`;
-        controls.innerHTML = html;
-    }
-
-    goToBrokenPage(p) {
-        const totalPages = Math.max(1, Math.ceil(this.brokenState.items.length / this.brokenState.pageSize));
-		if (!Number.isInteger(p) || p < 1 || p > totalPages || p === this.brokenState.page) return;
-        this.brokenState.page = p;
-        this.renderBrokenPage();
-    }
-
-    renderBrokenFiles(files) {
-        if (!files.length) {
-            return `<div class="text-sm opacity-60">No broken file details.</div>`;
-        }
-        const rows = files.map(f => {
-            const arr = f.arr_name ? `${this.escape(f.arr_name)}${f.arr_kind ? ` (${this.escape(f.arr_kind)})` : ''}` : '<span class="opacity-50">—</span>';
-            const ids = [];
-            if (f.media_id) ids.push(`media:${f.media_id}`);
-            if (f.episode_id) ids.push(`ep:${f.episode_id}`);
-            if (f.arr_file_id) ids.push(`file:${f.arr_file_id}`);
-            const idStr = ids.length ? `<span class="font-mono text-[10px] opacity-70">${ids.join(' · ')}</span>` : '';
-            const size = f.size ? this.formatBytes(f.size) : '-';
-            return `
-                <tr>
-                    <td class="font-mono text-xs break-all">${this.escape(f.file_name || '')}</td>
-                    <td class="text-xs">${this.escape(f.reason || '-')}</td>
-                    <td class="text-xs">${size}</td>
-                    <td class="text-xs">${arr}</td>
-                    <td>${idStr}</td>
-                </tr>
-            `;
-        }).join('');
-        return `
-            <div class="overflow-x-auto">
-                <table class="table table-xs">
-                    <thead><tr><th>File</th><th>Reason</th><th>Size</th><th>Arr</th><th>Ids</th></tr></thead>
-                    <tbody>${rows}</tbody>
-                </table>
-            </div>
-        `;
-    }
-
-    async recheckOne(name) {
-        try {
-            const res = await fetch(`${this.api}/repair/health/${encodeURIComponent(name)}/check`, {method: 'POST'});
-            if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
-            this.toast(`Recheck started for ${name}`, 'success');
-            // Recheck flips the entry to repairing; refresh shortly so the row updates.
-            setTimeout(() => { this.loadBroken(); this.loadStatus(); }, 800);
-        } catch (e) {
-            this.toast(`Recheck failed: ${e.message}`, 'error');
-        }
-    }
-
-    async fixOne(name) {
-        if (!confirm(`Send delete + re-search for "${name}" to its Arr?`)) return;
-        try {
-            const res = await fetch(`${this.api}/repair/fix`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({names: [name]}),
-            });
-            if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
-            this.toast(`Fix started for ${name}`, 'success');
-            window.location.reload();
-        } catch (e) {
-            this.toast(`Fix failed: ${e.message}`, 'error');
-        }
-    }
-
-    slug(s) {
-        return String(s || '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-    }
-
-    escapeAttr(s) {
-        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }
 
     formatBytes(n) {
         if (!n || n < 0) return '-';
-        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
         let i = 0;
         let v = n;
         while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
         return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
-    }
-
-    renderHistory(runs) {
-        const tbody = document.getElementById('runsTableBody');
-        const empty = document.getElementById('noRunsMessage');
-        tbody.innerHTML = '';
-        if (!runs.length) {
-            empty.classList.remove('hidden');
-            return;
-        }
-        empty.classList.add('hidden');
-        for (const run of runs) {
-            const tr = document.createElement('tr');
-            const start = run.started_at ? new Date(run.started_at) : null;
-            const end = run.completed_at ? new Date(run.completed_at) : null;
-            const duration = start && end ? this.formatDuration(end - start) : (start ? 'running' : '-');
-            tr.innerHTML = `
-                <td class="font-mono text-sm">${start ? start.toLocaleString() : '-'}</td>
-				<td>${this.escape(run.trigger || '-')}</td>
-                <td>${this.statusBadge(run.status)}</td>
-                <td>${run.stats?.probed ?? 0}</td>
-                <td class="${run.stats?.broken ? 'text-error font-medium' : ''}">${run.stats?.broken ?? 0}</td>
-                <td class="${run.stats?.repaired ? 'text-success font-medium' : ''}">${run.stats?.repaired ?? 0}</td>
-                <td class="${run.stats?.cleared ? 'text-warning font-medium' : ''}">${run.stats?.cleared ?? 0}</td>
-                <td>${duration}</td>
-				<td class="text-xs text-error">${this.escape(run.error || '')}</td>
-            `;
-            tbody.appendChild(tr);
-        }
-    }
-
-    statusBadge(status) {
-        const cls = {
-            running: 'badge-info',
-            completed: 'badge-success',
-            failed: 'badge-error',
-            cancelled: 'badge-warning',
-        }[status] || 'badge-ghost';
-		return `<span class="badge ${cls}">${this.escape(status || 'unknown')}</span>`;
     }
 
     formatDuration(ms) {
@@ -840,11 +731,6 @@ class RepairManager {
         return res.json();
     }
 
-    toast(message, type = 'info') {
-        if (typeof window.toast === 'function') return window.toast(message, type);
-        if (typeof window.showToast === 'function') return window.showToast(message, type);
-        console.log(`[${type}]`, message);
-    }
 }
 
 window.RepairManager = RepairManager;
@@ -862,8 +748,23 @@ class PAR2RecoveryManager {
         document.getElementById('par2SearchBtn').addEventListener('click', () => this.search(true));
         document.getElementById('par2MoreBtn').addEventListener('click', () => this.search(false));
         document.getElementById('par2RefreshBtn').addEventListener('click', () => this.loadJobs());
-        document.getElementById('par2Form').addEventListener('submit', (event) => { event.preventDefault(); this.start(); });
-        window.addEventListener('pagehide', () => { this.stopped = true; clearTimeout(this.timer); }, {once: true});
+        document.getElementById('par2Form').addEventListener('submit', (event) => { event.preventDefault(); this.review(); });
+        const search = repairElement('par2Search');
+        search.addEventListener('input', () => this.resetTargets());
+        search.addEventListener('keydown', e => {
+            if (e.key === 'Enter') { e.preventDefault(); this.search(true); }
+        });
+        repairElement('par2Target').addEventListener('change', () => { repairElement('par2Source').value = ''; });
+        repairElement('confirmRecovery').addEventListener('click', () => {
+            const dialog = repairElement('par2Dialog');
+            if (!dialog.open) return;
+            dialog.close();
+            if (this.reviewed !== this.targets.get(repairElement('par2Target').value)) {
+                this.status('The target changed. Review the selected file again.');
+                return;
+            }
+            this.start();
+        });
         this.loadJobs();
     }
 
@@ -877,9 +778,31 @@ class PAR2RecoveryManager {
         return data;
     }
 
+    resetTargets() {
+        this.searchRevision++;
+        this.cursor = '';
+        this.targets.clear();
+        repairElement('par2Target').replaceChildren();
+        repairElement('par2Source').value = '';
+        repairElement('par2MoreBtn').classList.add('hidden');
+        repairElement('par2SearchBtn').disabled = false;
+        this.status('Search to select a file.');
+    }
+
+    review() {
+        const file = this.targets.get(repairElement('par2Target').value);
+        if (!file) return this.status('Find and select an existing file first.');
+        const source = repairElement('par2Source').files?.[0];
+        if (source && source.size > 16 * 1024 * 1024) return this.status('The original NZB must be no larger than 16 MiB.');
+        this.reviewed = file;
+        repairElement('par2Choice').textContent = [file.nzb, file.file, source?.name || 'Use saved NZB'].join(' · ');
+        repairElement('par2Dialog').showModal();
+    }
+
     async search(reset) {
         const query = document.getElementById('par2Search').value.trim();
         if (query.length < 2) { this.status('Enter at least two characters from the NZB name.'); return; }
+        const selected = document.getElementById('par2Target').value;
         if (reset || query !== this.query) { this.cursor = ''; this.targets.clear(); document.getElementById('par2Target').replaceChildren(); }
         this.query = query;
         const revision = ++this.searchRevision;
@@ -904,6 +827,8 @@ class PAR2RecoveryManager {
                 option.textContent = `${item.nzb} — ${item.file}`;
                 select.append(option);
             }
+            if (this.targets.has(selected)) select.value = selected;
+            else document.getElementById('par2Source').value = '';
             document.getElementById('par2MoreBtn').classList.toggle('hidden', !this.cursor);
             this.status(this.targets.size ? 'Select a file and its original NZB, then start recovery.' : this.cursor ? 'No matches in this page. Continue searching or use a more specific NZB name.' : 'No matching supported plain files were found.');
         } catch (error) { if (revision === this.searchRevision) this.status(error.message); }
@@ -947,7 +872,7 @@ class PAR2RecoveryManager {
             this.renderJobs(jobs);
             const active = jobs.some(job => job.state === 'queued' || job.state === 'running');
             if (active) this.timer = setTimeout(() => this.loadJobs(), 2000);
-            if (!jobs.length) this.status('No recovery jobs yet.');
+            if (!jobs.length) repairElement('par2Jobs').append(repairNode('p', 'work-empty', 'No recovery jobs yet.'));
         } catch (error) { if (!this.stopped && revision === this.jobsRevision) this.status(error.message); }
     }
 
@@ -956,7 +881,7 @@ class PAR2RecoveryManager {
         list.replaceChildren();
         for (const job of jobs) {
             const row = document.createElement('div');
-            row.className = 'bg-base-200 rounded-lg p-3 space-y-2';
+            row.className = 'work-row recovery-row';
             const title = document.createElement('p');
             title.className = 'font-medium break-all';
             title.textContent = job.file;
@@ -967,7 +892,7 @@ class PAR2RecoveryManager {
             if (job.reason) { const reason = document.createElement('p'); reason.className = 'text-sm break-all'; reason.textContent = job.reason; row.append(reason); }
             if (job.state === 'queued' || job.state === 'running') {
                 const button = document.createElement('button');
-                button.type = 'button'; button.className = 'btn btn-outline btn-sm'; button.textContent = 'Cancel recovery';
+                button.type = 'button'; button.className = 'app-button'; button.textContent = 'Cancel recovery';
                 button.addEventListener('click', () => this.cancel(job.id, button));
                 row.append(button);
             }

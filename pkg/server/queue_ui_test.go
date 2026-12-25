@@ -61,7 +61,7 @@ func TestQueueOnlyReturnsRequestedPageChecks(t *testing.T) {
 		t.Fatal("unexpected health checks without opt-in")
 	}
 	checks := get("&include_health=1&page=2")
-	if len(checks) != 1 || checks["id-beta"].Status != storage.HealthBroken || checks["id-beta"].LastCheckedAt.IsZero() {
+	if len(checks) != 1 || checks["id-beta"].Entry != "Beta" || checks["id-beta"].Status != storage.HealthBroken || checks["id-beta"].LastCheckedAt.IsZero() {
 		t.Fatalf("wrong page checks: %+v", checks)
 	}
 }

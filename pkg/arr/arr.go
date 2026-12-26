@@ -290,27 +290,25 @@ func (s *Storage) SyncToConfig() []config.Arr {
 }
 
 func (s *Storage) SyncFromConfig(arrs []config.Arr) {
-	newMaps := xsync.NewMap[string, *Arr]()
+	// Publish each connection as a unit. A new token must never be paired
+	// with a previous host, or an old token copied to a new host.
+	configured := make(map[string]bool, len(arrs))
 	for _, a := range arrs {
-		newMaps.Store(a.Name, New(a.Name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source))
+		if a.Name == "" || strings.TrimSpace(a.Token) == "" || utils.ValidateURL(a.Host) != nil {
+			continue
+		}
+		configured[a.Name] = true
+		s.arrs.Store(a.Name, New(a.Name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source))
 	}
 
-	// AddOrUpdate or update arrs from config
+	// Keep the concurrent map itself stable for in-flight readers. Only
+	// auto-discovered connections can exist outside the saved configuration.
 	s.arrs.Range(func(name string, arr *Arr) bool {
-		if ac, ok := newMaps.Load(name); ok {
-			// Update existing arr with new config values.
-			// Only preserve the resolved host from memory if the new host is invalid.
-			if utils.ValidateURL(ac.Host) == nil {
-				ac.Host = arr.Host
-			}
-			ac.Token = cmp.Or(ac.Token, arr.Token)
-			newMaps.Store(name, ac)
-		} else {
-			newMaps.Store(name, arr)
+		if !configured[name] && arr.Source != SourceAuto {
+			s.arrs.Delete(name)
 		}
 		return true
 	})
-	s.arrs = newMaps
 }
 
 func (s *Storage) Monitor(ctx context.Context) error {

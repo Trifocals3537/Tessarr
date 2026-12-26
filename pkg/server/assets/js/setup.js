@@ -30,8 +30,9 @@ class SetupWizard {
             await this.loadExistingConfig();
 
             this.hideLoading();
-            this.showStep(this.currentStep);
             this.setupEventListeners();
+            this.toggleMountOptions();
+            this.showStep(this.currentStep);
         } catch (error) {
             console.error('Initialization error:', error);
             this.showError('Failed to initialize setup wizard: ' + error.message);
@@ -93,45 +94,50 @@ class SetupWizard {
             document.getElementById('download-folder').value = config.download_folder;
         }
 
-        // Populate mount settings
-		if (config.mount?.type === 'dfs') {
-            document.getElementById('mount-type-dfs').checked = true;
-			document.getElementById('mount-path').value = config.mount.mount_path || '';
-			document.getElementById('cache-dir').value = config.mount.dfs?.cache_dir || '';
-		} else if (config.mount?.type === 'rclone') {
-            document.getElementById('mount-type-rclone').checked = true;
-			document.getElementById('mount-path').value = config.mount.mount_path || '';
-			document.getElementById('cache-dir').value = config.mount.rclone?.cache_dir || '';
-			if (config.mount.rclone?.buffer_size) {
-				document.getElementById('rclone-buffer-size').value = config.mount.rclone.buffer_size;
-            }
+        const mount = config.mount;
+        if (mount) {
+            const selected = Array.from(document.getElementsByName('mount_type')).find(el => el.value === mount.type);
+            if (selected) selected.checked = true;
+            document.getElementById('mount-path').value = mount.mount_path || '';
+            document.getElementById('cache-dir').value = mount[mount.type]?.cache_dir || '';
+            document.getElementById('rclone-buffer-size').value = mount.rclone?.buffer_size || '';
         }
     }
 
     setupEventListeners() {
-        document.getElementById('auth-next-btn').addEventListener('click', () => this.handleAuthNext());
-        document.getElementById('skip-auth-btn').addEventListener('click', () => this.handleSkipAuth());
-        document.getElementById('debrid-back-btn').addEventListener('click', () => this.goToStep(1));
-        document.getElementById('debrid-next-btn').addEventListener('click', () => this.handleDebridNext());
+        const steps = document.getElementById('setup-steps');
+        const next = {auth: this.handleAuthNext, debrid: this.handleDebridNext, usenet: this.handleUsenetNext,
+            download: this.handleDownloadNext, mount: this.handleMountNext};
+        for (const [id, handler] of Object.entries(next)) {
+            document.getElementById(id + '-form').addEventListener('submit', event => {
+                event.preventDefault();
+                handler.call(this);
+            });
+        }
+        steps.querySelectorAll('[id$="-back-btn"]').forEach(button =>
+            button.addEventListener('click', () => this.goToStep(this.currentStep - 1)));
+        document.getElementById('skip-auth-btn')?.addEventListener('click', () => this.handleSkipAuth());
         document.getElementById('skip-debrid-btn').addEventListener('click', () => this.handleSkipDebrid());
-        document.getElementById('usenet-back-btn').addEventListener('click', () => this.goToStep(2));
-        document.getElementById('usenet-next-btn').addEventListener('click', () => this.handleUsenetNext());
         document.getElementById('skip-usenet-btn').addEventListener('click', () => this.handleSkipUsenet());
-        document.getElementById('download-back-btn').addEventListener('click', () => this.goToStep(3));
-        document.getElementById('download-next-btn').addEventListener('click', () => this.handleDownloadNext());
-        document.getElementById('mount-back-btn').addEventListener('click', () => this.goToStep(4));
-        document.getElementById('mount-next-btn').addEventListener('click', () => this.handleMountNext());
-        document.getElementById('mount-type-dfs').addEventListener('change', () => this.toggleMountOptions());
-        document.getElementById('mount-type-rclone').addEventListener('change', () => this.toggleMountOptions());
-        document.getElementById('mount-type-external').addEventListener('change', () => this.toggleMountOptions());
-        document.getElementById('mount-type-none').addEventListener('change', () => this.toggleMountOptions());
-        document.getElementById('overview-back-btn').addEventListener('click', () => this.goToStep(5));
+        steps.querySelectorAll('[name="mount_type"]').forEach(radio =>
+            radio.addEventListener('change', () => this.toggleMountOptions()));
+        steps.querySelectorAll('[data-edit]').forEach(button => button.addEventListener('click', () => {
+            this.editing = true;
+            this.currentStep = Number(button.dataset.edit);
+            this.showStep(this.currentStep);
+        }));
         document.getElementById('finish-btn').addEventListener('click', () => this.handleFinish());
+        steps.addEventListener('input', () => this.markDirty());
+        window.addEventListener('beforeunload', e => {
+            if (!this.dirty) return;
+            e.preventDefault();
+            e.returnValue = true;
+        });
     }
 
-    showLoading() {
-        this.refs.loadingState.classList.remove('hidden');
-        document.querySelectorAll('.setup-step').forEach(step => step.classList.add('hidden'));
+    markDirty() {
+        this.dirty = true;
+        document.getElementById('setup-status').textContent = 'Unsaved setup';
     }
 
     hideLoading() {
@@ -141,6 +147,7 @@ class SetupWizard {
     showError(message) {
         this.refs.errorMessage.textContent = message;
         this.refs.errorState.classList.remove('hidden');
+        this.refs.errorState.scrollIntoView({block: 'nearest'});
     }
 
     hideError() {
@@ -148,35 +155,43 @@ class SetupWizard {
     }
 
     goToStep(step) {
+        if (step > this.currentStep) {
+            this.markDirty();
+            // Editing from review returns there after validation, unless the
+            // only configured provider was skipped and another is needed.
+            if (this.editing && (this.hasDebridConfigured() || this.hasUsenetConfigured())) step = 6;
+        } else {
+            this.editing = false;
+        }
         this.currentStep = step;
         this.showStep(step);
     }
 
     showStep(step) {
         this.hideError();
-        document.querySelectorAll('.setup-step').forEach(s => s.classList.add('hidden'));
-
-        const stepElement = document.getElementById(`step-${step}`);
-        if (stepElement) {
-            stepElement.classList.remove('hidden');
+        const panel = document.getElementById('step-' + step);
+        document.querySelectorAll('.setup-step').forEach(s => s.classList.toggle('hidden', s !== panel));
+        document.getElementById('setup-progress').textContent = 'Step ' + step + ' of 6';
+        document.querySelectorAll('.setup-rail li').forEach((item, i) => {
+            item.classList.toggle('done', i + 1 < step);
+            if (i + 1 === step) item.setAttribute('aria-current', 'step');
+            else item.removeAttribute('aria-current');
+        });
+        if (step === 3) {
+            const optional = this.hasDebridConfigured();
+            document.getElementById('skip-usenet-btn').hidden = !optional;
+            document.getElementById('usenet-help').textContent = optional
+                ? 'Your debrid account is ready for review. Add an NNTP server or skip Usenet.'
+                : 'You skipped debrid. Add an NNTP server to continue, or go back to connect a debrid account.';
         }
-
-        this.updateProgressIndicators(step);
-
         if (step === 6) {
+            this.editing = false;
             this.populateOverview();
+        } else {
+            panel.querySelector('[type="submit"]').textContent = step === 5 || this.editing ? 'Review setup' : 'Continue';
         }
-    }
-
-    updateProgressIndicators(currentStep) {
-        for (let i = 1; i <= 6; i++) {
-            const indicator = document.getElementById(`step-indicator-${i}`);
-            if (i <= currentStep) {
-                indicator.classList.add('step-primary');
-            } else {
-                indicator.classList.remove('step-primary');
-            }
-        }
+        panel.querySelector('h2').focus({preventScroll: true});
+        window.scrollTo(0, 0);
     }
 
     handleAuthNext() {
@@ -184,33 +199,13 @@ class SetupWizard {
         const password = document.getElementById('auth-password').value;
         const confirmPassword = document.getElementById('auth-confirm-password').value;
 
-        if (username || password || confirmPassword) {
-            if (!username) {
-                this.showError('Username is required');
-                return;
-            }
-            if (!password) {
-                this.showError('Password is required');
-                return;
-            }
-            if (password !== confirmPassword) {
-                this.showError('Passwords do not match');
-                return;
-            }
-            if (password.length < 6) {
-                this.showError('Password must be at least 6 characters');
-                return;
-            }
-
-            this.setupState.step1 = {
-                username: username,
-                password: password,
-                skip_auth: false,
-            };
-        } else {
-            this.setupState.step1 = {skip_auth: true};
-        }
-
+        if (!username || !password) return this.showError('Enter a username and password to continue.');
+        if (password !== confirmPassword) return this.showError('Passwords do not match.');
+        const bytes = new TextEncoder();
+        if (bytes.encode(username).length > 128) return this.showError('Use a username of up to 128 bytes.');
+        const length = bytes.encode(password).length;
+        if (length < 6 || length > 72) return this.showError('Use a password of 6 to 72 bytes.');
+        this.setupState.step1 = {username, password, skip_auth: false};
         this.goToStep(2);
     }
 
@@ -249,73 +244,22 @@ class SetupWizard {
         const host = document.getElementById('usenet-host').value.trim();
         const port = document.getElementById('usenet-port').value.trim();
         const username = document.getElementById('usenet-username').value.trim();
-        const password = document.getElementById('usenet-password').value.trim();
+        const password = document.getElementById('usenet-password').value;
         const maxConnections = document.getElementById('usenet-max-connections').value.trim();
         const maxConnectionsPerReader = document.getElementById('usenet-max-connections-per-reader').value.trim();
         const useSSL = document.getElementById('usenet-ssl').checked;
 
-        // If any field is filled, validate all required fields
-        if (host || port || username || password || useSSL) {
-            if (!host) {
-                this.showError('Usenet server host is required');
-                return;
-            }
-            if (!port) {
-                this.showError('Usenet server port is required');
-                return;
-            }
-            if (!username) {
-                this.showError('Usenet username is required');
-                return;
-            }
-            if (!password) {
-                this.showError('Usenet password is required');
-                return;
-            }
-
-            // Validate port number
-            const portNum = parseInt(port);
-            if (isNaN(portNum) || portNum < 1 || portNum > 65535) {
-                this.showError('Please enter a valid port number (1-65535)');
-                return;
-            }
-
-            // Validate max connections if provided
-            if (maxConnections) {
-                const maxConns = parseInt(maxConnections);
-                if (isNaN(maxConns) || maxConns < 1 || maxConns > 100) {
-                    this.showError('Max connections must be between 1 and 100');
-                    return;
-                }
-            }
-
-            if (maxConnectionsPerReader) {
-                const maxConnsPerReader = parseInt(maxConnectionsPerReader);
-                if (isNaN(maxConnsPerReader) || maxConnsPerReader < 1 || maxConnsPerReader > 50) {
-                    this.showError('Connections per stream must be between 1 and 50');
-                    return;
-                }
-            }
-
-            this.setupState.step3 = {
-                host: host,
-                port: parseInt(port),
-                username: username,
-                password: password,
-                max_connections: maxConnections ? parseInt(maxConnections) : 30,
-                reader_connections: maxConnectionsPerReader ? parseInt(maxConnectionsPerReader) : 15,
-                ssl: useSSL,
-                skip_usenet: false,
-            };
-        } else {
-            // All fields empty - skip usenet
-            this.setupState.step3 = {skip_usenet: true};
-        }
-
-        if (!this.ensureProviderRequirement()) {
-            return;
-        }
-
+        if (!host || !username || !password) return this.showError('Enter the server host, username and password.');
+        const inRange = (value, max) => Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= max;
+        if (!inRange(port, 65535)) return this.showError('Use a port between 1 and 65535.');
+        if (maxConnections && !inRange(maxConnections, 100)) return this.showError('Use 1 to 100 total connections.');
+        if (maxConnectionsPerReader && !inRange(maxConnectionsPerReader, 50)) return this.showError('Use 1 to 50 connections per stream.');
+        this.setupState.step3 = {
+            host, port: Number(port), username, password, ssl: useSSL,
+            max_connections: Number(maxConnections) || 30,
+            reader_connections: Number(maxConnectionsPerReader) || 15,
+            skip_usenet: false
+        };
         this.goToStep(4);
     }
 
@@ -373,130 +317,62 @@ class SetupWizard {
     }
 
     toggleMountOptions() {
-        const isDFS = document.getElementById('mount-type-dfs').checked;
-        const isRclone = document.getElementById('mount-type-rclone').checked;
-        const isNone = document.getElementById('mount-type-none').checked;
-        const rcloneOptions = document.getElementById('rclone-options');
-
-        if (isDFS || isNone) {
-            rcloneOptions.classList.add('hidden');
-        } else {
-            rcloneOptions.classList.remove('hidden');
-        }
+        const type = document.querySelector('input[name="mount_type"]:checked').value;
+        document.getElementById('mount-path-container').hidden = type === 'none';
+        document.getElementById('mount-path').required = type !== 'none';
+        document.getElementById('cache-dir-container').hidden = type !== 'dfs' && type !== 'rclone';
+        document.getElementById('cache-dir').required = type === 'dfs';
+        document.getElementById('cache-help').textContent = type === 'dfs'
+            ? 'DFS needs a writable directory for file chunks.' : 'Optional. Leave blank to use the configured Rclone cache.';
+        document.getElementById('rclone-options').classList.toggle('hidden', type !== 'rclone');
     }
 
     handleMountNext() {
-        const mountType = document.querySelector('input[name="mount_type"]:checked').value;
-        const mountPath = document.getElementById('mount-path').value.trim();
-        const cacheDir = document.getElementById('cache-dir').value.trim();
-        const rcloneBufferSize = document.getElementById('rclone-buffer-size').value.trim();
-
-        if (!mountPath && mountType !== 'none') {
-            this.showError('Mount path is required');
-            return;
-        }
-
-        this.setupState.step5 = {
-            mount_type: mountType,
-            mount_path: mountPath,
-            cache_dir: cacheDir,
-        };
-
-        if (mountType === 'rclone' && rcloneBufferSize) {
-            this.setupState.step5.rclone_buffer_size = rcloneBufferSize;
-        }
-
+        const type = document.querySelector('input[name="mount_type"]:checked').value;
+        const path = document.getElementById('mount-path').value.trim();
+        const cache = document.getElementById('cache-dir').value.trim();
+        const buffer = document.getElementById('rclone-buffer-size').value.trim();
+        if (type !== 'none' && !path) return this.showError('Enter a mount path.');
+        if (type === 'dfs' && !cache) return this.showError('Enter a cache directory for DFS.');
+        const mount = {mount_type: type};
+        if (type !== 'none') mount.mount_path = path;
+        if ((type === 'dfs' || type === 'rclone') && cache) mount.cache_dir = cache;
+        if (type === 'rclone' && buffer) mount.rclone_buffer_size = buffer;
+        this.setupState.step5 = mount;
         this.goToStep(6);
     }
 
     populateOverview() {
-        const authOverview = document.getElementById('overview-auth');
-        if (this.setupState.step1 && this.setupState.step1.skip_auth) {
-            authOverview.textContent = 'Authentication disabled (skipped)';
-        } else if (this.setupState.step1 && this.setupState.step1.username) {
-            authOverview.textContent = `Username: ${this.setupState.step1.username}`;
-        } else {
-            authOverview.textContent = 'Not configured';
-        }
-
-        const debridOverview = document.getElementById('overview-debrid');
-        if (this.setupState.step2 && this.setupState.step2.skip_debrid) {
-            debridOverview.textContent = 'Debrid disabled (skipped)';
-        } else if (this.setupState.step2 && this.setupState.step2.provider) {
-			this.renderOverviewLines(debridOverview, [
-				['Provider', this.setupState.step2.provider]
-			]);
-        } else {
-            debridOverview.textContent = 'Not configured';
-        }
-
-        const usenetOverview = document.getElementById('overview-usenet');
-        if (this.setupState.step3 && this.setupState.step3.skip_usenet) {
-            usenetOverview.textContent = 'Usenet disabled (skipped)';
-        } else if (this.setupState.step3 && this.setupState.step3.host) {
-			this.renderOverviewLines(usenetOverview, [
-				['Server', `${this.setupState.step3.host}:${this.setupState.step3.port}`],
-				['Username', this.setupState.step3.username],
-				['Max Connections', this.setupState.step3.max_connections],
-				['Connections Per Stream', this.setupState.step3.reader_connections],
-				['Use SSL', this.setupState.step3.ssl ? 'Yes' : 'No']
-			]);
-        } else {
-            usenetOverview.textContent = 'Not configured';
-        }
-
-        const downloadOverview = document.getElementById('overview-download');
-        downloadOverview.textContent = (this.setupState.step4 && this.setupState.step4.download_folder) || 'Not set';
-
-        const mountOverview = document.getElementById('overview-mount');
-        if (this.setupState.step5 && this.setupState.step5.mount_type) {
-            let mountType = 'None';
-            if (this.setupState.step5.mount_type === 'rclone') {
-                mountType = 'Rclone';
-            } else if (this.setupState.step5.mount_type === 'external_rclone') {
-                mountType = 'External Rclone';
-            } else if (this.setupState.step5.mount_type === 'dfs') {
-                mountType = 'DFS (Tessarr File System)';
-            }
-			this.renderOverviewLines(mountOverview, [
-				['Type', mountType],
-				['Mount Path', this.setupState.step5.mount_path],
-				['Cache Directory', this.setupState.step5.cache_dir]
-			]);
-        } else {
-            mountOverview.textContent = 'Not configured';
-        }
+        const {step1: auth, step2: debrid, step3: usenet, step4: downloads, step5: mount} = this.setupState;
+        const summary = (id, lines) => {
+            document.getElementById('overview-' + id).textContent = lines.filter(Boolean).join('\n');
+        };
+        summary('auth', [auth.skip_auth ? 'Sign-in disabled' : auth.username]);
+        summary('debrid', [debrid.skip_debrid ? 'Skipped' : document.getElementById('debrid-provider').selectedOptions[0].text]);
+        summary('usenet', usenet.skip_usenet ? ['Skipped'] : [
+            usenet.host + ':' + usenet.port + (usenet.ssl ? ' · SSL' : ' · No SSL'),
+            usenet.username + ' · ' + usenet.max_connections + ' connections · ' + usenet.reader_connections + ' per stream'
+        ]);
+        summary('download', [downloads.download_folder]);
+        const names = {dfs: 'DFS', rclone: 'Rclone', external_rclone: 'External Rclone', none: 'No mount'};
+        summary('mount', [names[mount.mount_type], mount.mount_path,
+            mount.cache_dir && 'Cache · ' + mount.cache_dir,
+            mount.rclone_buffer_size && 'Buffer · ' + mount.rclone_buffer_size]);
     }
-
-	renderOverviewLines(container, lines) {
-		container.replaceChildren();
-		lines.forEach(([label, value]) => {
-			const paragraph = document.createElement('p');
-			const heading = document.createElement('strong');
-			heading.textContent = `${label}:`;
-			paragraph.append(heading, document.createTextNode(` ${value ?? ''}`));
-			container.appendChild(paragraph);
-		});
-	}
 
     async handleFinish() {
         const finishBtn = document.getElementById('finish-btn');
         const finishBtnText = document.getElementById('finish-btn-text');
         const finishBtnLoading = document.getElementById('finish-btn-loading');
 
+        if (this.currentStep !== 6 || finishBtn.disabled || !this.ensureProviderRequirement()) return;
+        this.hideError();
+        document.getElementById('setup-steps').inert = true;
         finishBtn.disabled = true;
         finishBtnText.classList.add('hidden');
         finishBtnLoading.classList.remove('hidden');
 
-        if (!this.ensureProviderRequirement()) {
-            finishBtn.disabled = false;
-            finishBtnText.classList.remove('hidden');
-            finishBtnLoading.classList.add('hidden');
-            return;
-        }
-
         try {
-            // Collect all data
             const setupData = {
                 auth: this.setupState.step1,
                 debrid: this.setupState.step2,
@@ -517,14 +393,17 @@ class SetupWizard {
             }
 
             const data = await response.json();
-            window.tessarrUtils.createToast('Setup completed successfully! Redirecting...', 'success');
+            if (!data.success) throw new Error('Could not confirm setup. Check the settings and try again.');
+            this.dirty = false;
+            document.getElementById('setup-status').textContent = 'Saved';
+            window.tessarrUtils.createToast('Setup saved. Tessarr is restarting.', 'success');
 
             setTimeout(() => {
                 window.location.href = window.tessarrUtils.joinURL(window.urlBase, '/');
             }, 1500);
 
         } catch (error) {
-            console.error('Finish error:', error);
+            document.getElementById('setup-steps').inert = false;
             this.showError(error.message || 'Failed to complete setup');
             finishBtn.disabled = false;
             finishBtnText.classList.remove('hidden');

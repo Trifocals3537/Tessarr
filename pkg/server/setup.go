@@ -56,9 +56,10 @@ func (s *Server) SetupHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := map[string]any{
-		"URLBase": cfg.URLBase,
-		"Page":    "setup",
-		"Title":   "Setup Wizard",
+		"URLBase":     cfg.URLBase,
+		"Page":        "setup",
+		"Title":       "Setup Wizard",
+		"CanSkipAuth": isLoopbackBindAddress(cfg.BindAddress),
 	}
 	err := s.templates.ExecuteTemplate(w, "setup_layout", data)
 	if err != nil {
@@ -260,32 +261,7 @@ func (s *Server) setupCompleteHandler(w http.ResponseWriter, r *http.Request) {
 		if draft.MaxActiveDownloads == 0 {
 			draft.MaxActiveDownloads = 5
 		}
-		draft.Mount.Type = config.MountType(req.Mount.MountType)
-		switch req.Mount.MountType {
-		case "dfs":
-			draft.Mount.MountPath = req.Mount.MountPath
-			draft.Mount.DFS.CacheDir = req.Mount.CacheDir
-			if draft.Mount.DFS.ChunkSize == "" {
-				draft.Mount.DFS.ChunkSize = "8MB"
-			}
-			if draft.Mount.DFS.ReadAheadSize == "" {
-				draft.Mount.DFS.ReadAheadSize = "32MB"
-			}
-			if draft.Mount.DFS.CacheExpiry == "" {
-				draft.Mount.DFS.CacheExpiry = "24h"
-			}
-		case "rclone":
-			draft.Mount.MountPath = req.Mount.MountPath
-			if req.Mount.CacheDir != "" {
-				draft.Mount.Rclone.CacheDir = req.Mount.CacheDir
-			}
-			if draft.Mount.Rclone.VfsCacheMode == "" {
-				draft.Mount.Rclone.VfsCacheMode = "full"
-			}
-			if draft.Mount.Rclone.DirCacheTime == "" {
-				draft.Mount.Rclone.DirCacheTime = "5m"
-			}
-		}
+		req.applyMount(&draft.Mount)
 		return draft.ValidateNormalized()
 	})
 	if err != nil {
@@ -309,4 +285,38 @@ func (s *Server) setupCompleteHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.ConfigDefault.NewEncoder(w).Encode(response)
+}
+
+func (req *SetupCompleteRequest) applyMount(mount *config.Mount) {
+	mount.Type = config.MountType(req.Mount.MountType)
+	switch req.Mount.MountType {
+	case "dfs":
+		mount.MountPath = req.Mount.MountPath
+		mount.DFS.CacheDir = req.Mount.CacheDir
+		if mount.DFS.ChunkSize == "" {
+			mount.DFS.ChunkSize = "8MB"
+		}
+		if mount.DFS.ReadAheadSize == "" {
+			mount.DFS.ReadAheadSize = "32MB"
+		}
+		if mount.DFS.CacheExpiry == "" {
+			mount.DFS.CacheExpiry = "24h"
+		}
+	case "external_rclone":
+		mount.MountPath = req.Mount.MountPath
+	case "rclone":
+		mount.MountPath = req.Mount.MountPath
+		if req.Mount.CacheDir != "" {
+			mount.Rclone.CacheDir = req.Mount.CacheDir
+		}
+		if req.Mount.RcloneBufferSize != "" {
+			mount.Rclone.BufferSize = req.Mount.RcloneBufferSize
+		}
+		if mount.Rclone.VfsCacheMode == "" {
+			mount.Rclone.VfsCacheMode = "full"
+		}
+		if mount.Rclone.DirCacheTime == "" {
+			mount.Rclone.DirCacheTime = "5m"
+		}
+	}
 }

@@ -2,15 +2,18 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	json "github.com/bytedance/sonic"
 
@@ -583,7 +586,7 @@ func (s *Server) handleGetTorrents(w http.ResponseWriter, r *http.Request) {
 		categories = append(categories, c)
 	}
 
-	utils.JSONResponse(w, map[string]any{
+	response := map[string]any{
 		"torrents":    paginatedTorrents,
 		"total":       total,
 		"page":        page,
@@ -592,41 +595,80 @@ func (s *Server) handleGetTorrents(w http.ResponseWriter, r *http.Request) {
 		"has_prev":    page > 1,
 		"has_next":    page < totalPages,
 		"categories":  categories,
-	}, http.StatusOK)
+	}
+	if r.URL.Query().Get("include_health") == "1" {
+		response["file_checks"] = queueFileChecks(paginatedTorrents, config.Get().FolderNaming, s.manager.Storage().GetEntryHealth)
+	}
+	utils.JSONResponse(w, response, http.StatusOK)
 }
 
-// sortQueuedTorrents sorts torrents based on the given field and order
-func sortQueuedTorrents(torrents []*storage.Entry, sortBy, sortOrder string) {
-	if len(torrents) == 0 {
-		return
-	}
+type queueFileCheck struct {
+	Entry         string               `json:"entry,omitempty"`
+	Status        storage.HealthStatus `json:"status"`
+	LastCheckedAt time.Time            `json:"last_checked_at,omitzero"`
+}
 
-	less := func(i, j int) bool {
-		var result bool
+// Look up stored evidence only for the displayed page. Folder names can be
+// reused or shared, so a name match alone cannot establish file ownership.
+func queueFileChecks(page []*storage.Entry, naming config.WebDavFolderNaming, lookup func(string) (*storage.EntryHealth, error)) map[string]queueFileCheck {
+	checks := make(map[string]queueFileCheck)
+	for _, entry := range page {
+		if entry.State != storage.EntryStatePausedUP || entry.InfoHash == "" {
+			continue
+		}
+		health, err := lookup(storage.GetTorrentFolder(naming, entry))
+		if err == nil {
+			if check := storedCheck(health, entry.InfoHash, entry.Protocol); check != nil {
+				checks[entry.InfoHash] = *check
+			}
+		}
+	}
+	return checks
+}
+
+func storedCheck(health *storage.EntryHealth, owner string, protocol config.Protocol) *queueFileCheck {
+	if health == nil || health.Cleared || health.Archived || owner == "" ||
+		health.OwnerInfoHash != owner || (protocol != "" && health.Protocol != "" && health.Protocol != protocol) {
+		return nil
+	}
+	status := health.Status
+	if health.Dirty && status != storage.HealthRepairing {
+		status = storage.HealthStale
+	}
+	if status == storage.HealthHealthy && (health.LastCheckedAt.IsZero() ||
+		(!health.NextCheckDueAt.IsZero() && !health.NextCheckDueAt.After(time.Now()))) {
+		status = storage.HealthStale
+	}
+	return &queueFileCheck{Entry: health.EntryName, Status: status, LastCheckedAt: health.LastCheckedAt}
+}
+
+// Keep page boundaries stable across refreshes when many entries have the
+// same progress, size or timestamp.
+func sortQueuedTorrents(torrents []*storage.Entry, sortBy, sortOrder string) {
+	slices.SortFunc(torrents, func(a, b *storage.Entry) int {
+		var order int
 		switch sortBy {
 		case "name":
-			result = strings.ToLower(torrents[i].Name) < strings.ToLower(torrents[j].Name)
+			order = cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		case "size":
-			result = torrents[i].Size < torrents[j].Size
-		case "added_on":
-			result = torrents[i].AddedOn.Before(torrents[j].AddedOn)
+			order = cmp.Compare(a.Size, b.Size)
 		case "progress":
-			result = torrents[i].Progress < torrents[j].Progress
+			order = cmp.Compare(a.Progress, b.Progress)
 		case "category":
-			result = strings.ToLower(torrents[i].Category) < strings.ToLower(torrents[j].Category)
+			order = cmp.Compare(strings.ToLower(a.Category), strings.ToLower(b.Category))
 		case "state":
-			result = torrents[i].State < torrents[j].State
+			order = cmp.Compare(a.State, b.State)
 		default:
-			result = torrents[i].AddedOn.Before(torrents[j].AddedOn)
+			order = a.AddedOn.Compare(b.AddedOn)
 		}
-
+		if order == 0 {
+			return cmp.Compare(a.InfoHash, b.InfoHash)
+		}
 		if sortOrder == "desc" {
-			return !result
+			return -order
 		}
-		return result
-	}
-
-	sort.Slice(torrents, less)
+		return order
+	})
 }
 
 func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {
@@ -676,6 +718,14 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	s.handleConfigChange(w, r, false)
+}
+
+func (s *Server) handlePreviewConfig(w http.ResponseWriter, r *http.Request) {
+	s.handleConfigChange(w, r, true)
+}
+
+func (s *Server) handleConfigChange(w http.ResponseWriter, r *http.Request, preview bool) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
@@ -696,7 +746,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Warning", `299 - "POST /api/config is deprecated; use PUT for replacement or PATCH for partial updates"`)
 	}
 	var clientErr error
-	result, err := config.Update(func(draft *config.Config) error {
+	edit := func(draft *config.Config) error {
 		newConfig, decodeErr := decodeConfigUpdate(r.Method, bytes.NewReader(body), draft)
 		if decodeErr != nil {
 			clientErr = decodeErr
@@ -734,7 +784,32 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		*draft = *newConfig
 		return nil
-	})
+	}
+	var result config.UpdateResult
+	switch {
+	case preview:
+		result.RestartRequired, err = config.PreviewUpdate(edit)
+	case r.URL.Query().Get("restart") == "deny":
+		result, err = config.UpdateLive(edit)
+	default:
+		result, err = config.Update(edit)
+	}
+	if errors.Is(err, config.ErrRestartRequired) {
+		http.Error(w, "The configuration now requires a restart. Review the changes again.", http.StatusConflict)
+		return
+	}
+	if preview {
+		w.Header().Set("Cache-Control", "no-store")
+		switch {
+		case clientErr != nil:
+			http.Error(w, "Invalid configuration: "+clientErr.Error(), http.StatusBadRequest)
+		case err != nil:
+			http.Error(w, "Could not preview configuration", http.StatusInternalServerError)
+		default:
+			utils.JSONResponse(w, map[string]bool{"restart_required": result.RestartRequired}, http.StatusOK)
+		}
+		return
+	}
 	if err != nil {
 		if clientErr != nil {
 			s.logger.Warn().Err(clientErr).Msg("Rejected configuration update")
@@ -761,15 +836,16 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		if err := logger.SetLevel(result.Active.LogLevel); err != nil {
 			s.logger.Error().Err(err).Msg("Failed to apply log level after live update")
 		}
-		s.manager.Arr().SyncFromConfig(result.Active.Arrs)
+		if !reflect.DeepEqual(result.Previous.Arrs, result.Active.Arrs) {
+			s.manager.Arr().SyncFromConfig(result.Active.Arrs)
+		}
 		if strmChanged && s.manager.Strm() != nil {
 			s.manager.Strm().SweepAsync("config_change")
 		}
-		// Reschedule/reapply the repair sweep if its settings changed.
-		if svc := s.manager.Repair(); svc != nil {
-			if err := svc.ApplyConfig(); err != nil {
-				s.logger.Warn().Err(err).Msg("Failed to apply repair config after live update")
-			}
+		if err := s.applyRepairChange(result); err != nil {
+			s.logger.Error().Err(err).Msg("Failed to apply repair config after live update")
+			http.Error(w, "Settings saved, but Repair could not apply them. Check the Repair schedule and logs.", http.StatusInternalServerError)
+			return
 		}
 	}
 
@@ -795,11 +871,55 @@ func validateConfigUpdate(candidate *config.Config) error {
 	if err := candidate.ValidateDeployment(); err != nil {
 		return fmt.Errorf("deployment safety check: %w", err)
 	}
-	return nil
+	for _, a := range candidate.Arrs {
+		if utils.ValidateURL(a.Host) != nil || strings.TrimSpace(a.Token) == "" {
+			return errors.New("invalid Arr host or API token")
+		}
+	}
+	return validateRepairConfig(candidate.Repair)
 }
 
 func (s *Server) handleGetRepairConfig(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, config.Get().Repair, http.StatusOK)
+}
+
+func validateRepairConfig(req config.RepairConfig) error {
+	if req.Enabled {
+		if strings.TrimSpace(req.Schedule) == "" {
+			return errors.New("schedule is required when Repair is enabled")
+		}
+		if _, err := utils.ConvertToJobDef(req.Schedule); err != nil {
+			return fmt.Errorf("invalid Repair schedule: %w", err)
+		}
+		if stop := strings.TrimSpace(req.StopSchedule); stop != "" {
+			if _, err := utils.ConvertToJobDef(stop); err != nil {
+				return fmt.Errorf("invalid Repair stop schedule: %w", err)
+			}
+		}
+		if req.RecheckInterval != "" {
+			if d, err := utils.ParseDuration(req.RecheckInterval); err != nil || d <= 0 {
+				return errors.New("repair recheck_interval must be a positive duration")
+			}
+		}
+		if req.Source != "" && req.Source != config.RepairSourceArr && req.Source != config.RepairSourceManaged {
+			return errors.New("invalid Repair source (must be 'arr' or 'managed')")
+		}
+	}
+	if req.NNTPConnectionPercent < 0 || req.NNTPConnectionPercent > 100 {
+		return errors.New("invalid nntp_connection_percent (must be between 0 and 100)")
+	}
+	return nil
+}
+
+func (s *Server) applyRepairChange(result config.UpdateResult) error {
+	// ApplyConfig stops active work before registering the new schedule.
+	if reflect.DeepEqual(result.Previous.Repair, result.Active.Repair) {
+		return nil
+	}
+	if svc := s.manager.Repair(); svc != nil {
+		return svc.ApplyConfig()
+	}
+	return nil
 }
 
 func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request) {
@@ -808,29 +928,8 @@ func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	if req.Enabled {
-		if strings.TrimSpace(req.Schedule) == "" {
-			http.Error(w, "Schedule is required when repair is enabled", http.StatusBadRequest)
-			return
-		}
-		if _, err := utils.ConvertToJobDef(req.Schedule); err != nil {
-			http.Error(w, fmt.Sprintf("Invalid schedule: %v", err), http.StatusBadRequest)
-			return
-		}
-		if req.RecheckInterval != "" {
-			if _, err := utils.ParseDuration(req.RecheckInterval); err != nil {
-				http.Error(w, fmt.Sprintf("Invalid recheck_interval: %v", err), http.StatusBadRequest)
-				return
-			}
-		}
-		if req.Source != "" && req.Source != config.RepairSourceArr && req.Source != config.RepairSourceManaged {
-			http.Error(w, "Invalid source (must be 'arr' or 'managed')", http.StatusBadRequest)
-			return
-		}
-	}
-	if req.NNTPConnectionPercent < 0 || req.NNTPConnectionPercent > 100 {
-		http.Error(w, "Invalid nntp_connection_percent (must be between 0 and 100)", http.StatusBadRequest)
+	if err := validateRepairConfig(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -849,12 +948,10 @@ func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if svc := s.manager.Repair(); svc != nil {
-		if err := svc.ApplyConfig(); err != nil {
-			s.logger.Warn().Err(err).Msg("Failed to apply repair config")
-			http.Error(w, "Saved, but failed to apply: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
+	if err := s.applyRepairChange(result); err != nil {
+		s.logger.Warn().Err(err).Msg("Failed to apply repair config")
+		http.Error(w, "Saved, but failed to apply: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	utils.JSONResponse(w, result.Active.Repair, http.StatusOK)
@@ -1019,16 +1116,25 @@ func (s *Server) handleClearRepairRuns(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+type entryHealthResponse struct {
+	*storage.EntryHealth
+	ReplacementRevision string `json:"replacement_revision,omitempty"`
+}
+
 func (s *Server) handleListEntryHealth(w http.ResponseWriter, r *http.Request) {
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
-	out := make([]*storage.EntryHealth, 0)
-	_ = s.manager.Storage().ForEachEntryHealth(func(state *storage.EntryHealth) error {
+	out := make([]entryHealthResponse, 0)
+	err := s.manager.Storage().ForEachEntryHealth(func(state *storage.EntryHealth) error {
 		if statusFilter != "" && string(state.Status) != statusFilter {
 			return nil
 		}
-		out = append(out, state)
+		out = append(out, entryHealthResponse{state, manager.ReplacementRevision(state)})
 		return nil
 	})
+	if err != nil {
+		http.Error(w, "Unable to load entry checks", http.StatusInternalServerError)
+		return
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].EntryName < out[j].EntryName
 	})
@@ -1046,7 +1152,7 @@ func (s *Server) handleGetEntryHealth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Entry health not found", http.StatusNotFound)
 		return
 	}
-	utils.JSONResponse(w, state, http.StatusOK)
+	utils.JSONResponse(w, entryHealthResponse{state, manager.ReplacementRevision(state)}, http.StatusOK)
 }
 
 func (s *Server) handleRecheckMedia(w http.ResponseWriter, r *http.Request) {
@@ -1109,6 +1215,28 @@ func (s *Server) handleRecheckEntry(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, state, http.StatusOK)
 }
 
+func (s *Server) handleFixReviewed(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reviews map[string]string `json:"reviews"`
+	}
+	// Batches may include the full list of broken entries.
+	if err := utils.DecodeJSONRequestBounded(w, r, &req, 4<<20); err != nil {
+		if utils.IsRequestTooLarge(err) {
+			http.Error(w, "Selection too large. Review fewer entries.", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "Invalid replacement review", http.StatusBadRequest)
+		return
+	}
+	svc := s.manager.Repair()
+	if svc == nil {
+		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	run, err := svc.FixReviewed(s.manager.Context(), req.Reviews)
+	writeFixResponse(w, run, err)
+}
+
 // handleFixBroken kicks off the Arr delete + re-search pass on currently
 // broken entries. Body: {"names": ["...", ...]}. Empty/missing names ⇒ fix
 // every broken entry in storage.
@@ -1129,9 +1257,13 @@ func (s *Server) handleFixBroken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run, err := svc.FixBroken(s.manager.Context(), req.Names)
+	writeFixResponse(w, run, err)
+}
+
+func writeFixResponse(w http.ResponseWriter, run *storage.RepairRun, err error) {
 	if err != nil {
 		status := http.StatusBadRequest
-		if strings.Contains(err.Error(), "already running") {
+		if errors.Is(err, manager.ErrReplacementChanged) || strings.Contains(err.Error(), "already running") {
 			status = http.StatusConflict
 		}
 		http.Error(w, err.Error(), status)

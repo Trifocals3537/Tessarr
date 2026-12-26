@@ -360,45 +360,29 @@ class TessarrUtils {
 
         if (!themeToggle) return;
 
+        // Only persist an explicit choice. First-time visitors can follow OS changes.
+        let explicit = htmlElement.hasAttribute('data-saved-theme');
         const setTheme = (theme) => {
             htmlElement.setAttribute('data-theme', theme);
-            localStorage.setItem('theme', theme);
             themeToggle.checked = theme === 'dark';
-
-            // Smooth theme transition
-            document.body.style.transition = 'background-color 0.3s ease, color 0.3s ease';
-            setTimeout(() => {
-                document.body.style.transition = '';
-            }, 300);
-
-            // Emit theme change event
             window.dispatchEvent(new CustomEvent('themechange', {detail: {theme}}));
         };
 
-        // Load saved theme
-        const savedTheme = localStorage.getItem('theme');
-        if (savedTheme) {
-            setTheme(savedTheme);
-        } else if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
-            setTheme('dark');
-        } else {
-            setTheme('light');
-        }
-
-        // Theme toggle event
+        setTheme(htmlElement.dataset.theme);
         themeToggle.addEventListener('change', () => {
-            const currentTheme = htmlElement.getAttribute('data-theme');
-            setTheme(currentTheme === 'dark' ? 'light' : 'dark');
+            const theme = themeToggle.checked ? 'dark' : 'light';
+            explicit = true;
+            setTheme(theme);
+            try {
+                localStorage.setItem('theme', theme);
+            } catch {
+                // Storage may be unavailable in a restricted browser.
+            }
         });
 
-        // Listen for system theme changes
-        if (window.matchMedia) {
-            window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
-                if (!localStorage.getItem('theme')) {
-                    setTheme(e.matches ? 'dark' : 'light');
-                }
-            });
-        }
+        window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener('change', e => {
+            if (!explicit) setTheme(e.matches ? 'dark' : 'light');
+        });
     }
 
     // Version info
@@ -458,98 +442,15 @@ class TessarrUtils {
         }
     }
 
-    // Mobile navigation dropdown handler
-    setupMobileNavigation() {
-        const mobileMenuBtn = document.querySelector('.navbar-start .dropdown [role="button"]');
-        const mobileMenu = document.querySelector('.navbar-start .dropdown .dropdown-content');
-        const dropdown = document.querySelector('.navbar-start .dropdown');
-
-        if (!mobileMenuBtn || !mobileMenu || !dropdown) return;
-
-        let isOpen = false;
-
-        const openDropdown = () => {
-            if (!isOpen) {
-                dropdown.classList.add('dropdown-open');
-                mobileMenuBtn.setAttribute('aria-expanded', 'true');
-                isOpen = true;
-            }
-        };
-
-        const closeDropdown = () => {
-            if (isOpen) {
-                dropdown.classList.remove('dropdown-open');
-                mobileMenuBtn.setAttribute('aria-expanded', 'false');
-                isOpen = false;
-            }
-        };
-
-        const toggleDropdown = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-
-            if (isOpen) {
-                closeDropdown();
-            } else {
-                openDropdown();
-            }
-        };
-
-        // Handle button clicks (both mouse and touch)
-        mobileMenuBtn.addEventListener('click', toggleDropdown);
-        mobileMenuBtn.addEventListener('touchend', (e) => {
-            e.preventDefault();
-            toggleDropdown(e);
-        });
-
-        // Close dropdown when clicking outside
-        document.addEventListener('click', (e) => {
-            if (isOpen && !dropdown.contains(e.target)) {
-                closeDropdown();
-            }
-        });
-
-        // Close dropdown when touching outside
-        document.addEventListener('touchend', (e) => {
-            if (isOpen && !dropdown.contains(e.target)) {
-                closeDropdown();
-            }
-        });
-
-        // Close dropdown when clicking menu items
-        mobileMenu.addEventListener('click', (e) => {
-            if (e.target.tagName === 'A') {
-                closeDropdown();
-            }
-        });
-
-        // Handle keyboard navigation
-        mobileMenuBtn.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                toggleDropdown(e);
-            } else if (e.key === 'Escape') {
-                closeDropdown();
-            }
-        });
-
-        // Set initial aria attributes
-        mobileMenuBtn.setAttribute('aria-expanded', 'false');
-        mobileMenuBtn.setAttribute('aria-haspopup', 'true');
-    }
-
     // Global event listeners
     setupGlobalEventListeners() {
-        // Setup mobile navigation dropdown
-        this.setupMobileNavigation();
-
         // Smooth scroll for anchor links
         document.addEventListener('click', (e) => {
             const link = e.target.closest('a[href^="#"]');
-            if (link && link.getAttribute('href') !== '#') {
-                e.preventDefault();
-                const target = document.querySelector(link.getAttribute('href'));
+            if (link && !link.classList.contains('app-skip') && link.getAttribute('href') !== '#') {
+                const target = document.getElementById(link.getAttribute('href').slice(1));
                 if (target) {
+                    e.preventDefault();
                     target.scrollIntoView({behavior: 'smooth', block: 'start'});
                 }
             }

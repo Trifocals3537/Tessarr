@@ -1,5 +1,5 @@
 {{ define "config" }}
-<div class="space-y-6">
+<div class="settings-page">
     {{ if .SetupError }}
     <div role="alert" class="alert alert-warning">
         <i class="bi bi-exclamation-triangle text-xl"></i>
@@ -12,82 +12,85 @@
     </div>
     {{ end }}
 
-    <form id="configForm" class="space-y-6">
-        <div class="card bg-base-100 shadow-xl">
-            <div class="card-body">
-                <div class="border-b border-base-300 mb-8 overflow-x-auto">
-                    <nav class="flex min-w-max gap-8" aria-label="Configuration Tabs">
-                        <button type="button"
-                                class="tab-button active flex items-center gap-2 py-3 px-1 border-b-2 border-primary text-primary font-medium text-sm"
-                                data-tab="general">
-                            <i class="bi bi-gear text-lg"></i>
-                            <span class="hidden sm:inline">General</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="downloads">
-                            <i class="bi bi-download text-lg"></i>
-                            <span class="hidden sm:inline">Downloads</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="providers">
-                            <i class="bi bi-collection text-lg"></i>
-                            <span class="hidden sm:inline">Providers</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="auth">
-                            <i class="bi bi-shield-lock text-lg"></i>
-                            <span class="hidden sm:inline">Auth</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="arrs">
-                            <i class="bi bi-collection text-lg"></i>
-                            <span class="hidden sm:inline">*Arrs</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="notifications">
-                            <i class="bi bi-bell text-lg"></i>
-                            <span class="hidden sm:inline">Notifications</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="mounts">
-                            <i class="bi bi-hdd-stack text-lg"></i>
-                            <span class="hidden sm:inline">Mounts</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="strm">
-                            <i class="bi bi-play-btn text-lg"></i>
-                            <span class="hidden sm:inline">STRM Library</span>
-                        </button>
-                        <button type="button"
-                                class="tab-button flex items-center gap-2 py-3 px-1 border-b-2 border-transparent text-base-content/70 hover:text-base-content hover:border-base-300 font-medium text-sm transition-colors"
-                                data-tab="repair">
-                            <i class="bi bi-heart-pulse text-lg"></i>
-                            <span class="hidden sm:inline">Repair</span>
-                        </button>
-                    </nav>
-                </div>
-
-                <div class="sticky top-20 z-30 flex justify-end mb-6">
-                    <button type="submit" class="btn btn-success btn-lg shadow-lg">
-                        <i class="bi bi-save mr-2"></i>Save Configuration
-                    </button>
-                </div>
-
-                <div class="tab-content-container">
-
-                    <div class="tab-content" data-tab-content="general">
+    <div class="settings-bar" id="settingsBar">
+        <div class="settings-state" role="status">
+            <strong id="settingsStatus">Loading settings…</strong>
+            <span id="settingsDetail"></span>
+        </div>
+        <div class="app-actions">
+            <a id="editAccess" href="#tab-auth" class="app-button" hidden>Review access</a>
+            <a id="settingsSignIn" href="{{.URLBase}}login" class="app-button" target="_blank" rel="noopener" hidden>Sign in (new tab)</a>
+            <button type="button" id="checkSettings" class="app-button" hidden>Check again</button>
+            <button type="button" id="discardSettings" class="app-button" disabled>Discard</button>
+            <button type="submit" form="configForm" id="saveSettings" class="app-button app-primary" disabled>Save changes</button>
+        </div>
+    </div>
+    <div class="settings-grid">
+        <nav class="settings-nav" aria-label="Settings sections">
+            <div>
+                <h2>Application</h2>
+                <a href="#tab-general" data-tab="general"><i class="bi bi-sliders" aria-hidden="true"></i>General</a>
+                <a href="#tab-auth" data-tab="auth"><i class="bi bi-shield-lock" aria-hidden="true"></i>Access</a>
+                <a href="#tab-notifications" data-tab="notifications"><i class="bi bi-bell" aria-hidden="true"></i>Notifications</a>
+            </div>
+            <div>
+                <h2>Connections</h2>
+                <a href="#tab-providers" data-tab="providers"><i class="bi bi-cloud" aria-hidden="true"></i>Providers</a>
+                <a href="#tab-arrs" data-tab="arrs"><i class="bi bi-collection" aria-hidden="true"></i>Arr apps</a>
+            </div>
+            <div>
+                <h2>Library</h2>
+                <a href="#tab-downloads" data-tab="downloads"><i class="bi bi-download" aria-hidden="true"></i>Downloads</a>
+                <a href="#tab-mounts" data-tab="mounts"><i class="bi bi-hdd-stack" aria-hidden="true"></i>Mount</a>
+                <a href="#tab-strm" data-tab="strm"><i class="bi bi-file-play" aria-hidden="true"></i>STRM library</a>
+                <a href="#tab-repair" data-tab="repair"><i class="bi bi-wrench" aria-hidden="true"></i>Repair</a>
+            </div>
+        </nav>
+        <select class="select settings-select" id="settingsSelect" aria-label="Settings section"></select>
+        <form id="configForm" inert novalidate>
+                    <div class="settings-section" data-tab-content="general">
                         <div class="space-y-6">
                             <h2 class="text-2xl font-bold flex items-center mb-6">
-                                <i class="bi bi-gear mr-3 text-primary"></i>General Settings
+                                <i class="bi bi-gear mr-3 text-primary"></i>General
                             </h2>
 
+                            <h3>Network</h3>
+                            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                                <div>
+                                    <label class="label" for="urlBase">
+                                        <span class="font-medium">URL Base</span>
+                                    </label>
+                                    <input type="text" class="input w-full" id="urlBase" name="url_base"
+                                           placeholder="/">
+                                    <span class="text-sm opacity-70">URL base for the application</span>
+                                </div>
+
+                                <div>
+                                    <label class="label" for="bindAddress">
+                                        <span class="font-medium">Bind Address</span>
+                                    </label>
+                                    <input type="text" class="input w-full" id="bindAddress" name="bind_address"
+                                           placeholder="127.0.0.1">
+                                    <span class="text-sm opacity-70">Defaults to the local machine (127.0.0.1)</span>
+                                </div>
+
+                                <div>
+                                    <label class="label" for="port">
+                                        <span class="font-medium">Port</span>
+                                    </label>
+                                    <input type="number" class="input w-full" id="port" name="port" min="1" max="65535" placeholder="8282">
+                                    <span class="text-sm opacity-70">Application port</span>
+                                </div>
+                                <div>
+                                    <label class="label" for="appUrl">
+                                        <span class="font-medium">Application URL</span>
+                                    </label>
+                                    <input type="text" class="input w-full" id="appUrl" name="app_url"
+                                           placeholder="http://192.168.0.1:8282">
+                                    <span class="text-sm opacity-70">Public base URL used for playback links</span>
+                                </div>
+                            </div>
+                            <h3>Logging and browser</h3>
                             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                                 <div>
                                     <label class="label" for="log-level">
@@ -105,47 +108,15 @@
                                     <label class="label">
                                         <span class="font-medium">Magnet Link Handler</span>
                                     </label>
-                                    <button type="button" class="btn btn-primary w-full"
+                                    <button type="button" class="app-button w-full"
                                             onclick="registerMagnetLinkHandler();" id="registerMagnetLink">
                                         <i class="bi bi-magnet mr-2"></i>Register Magnet Handler
                                     </button>
                                 </div>
                             </div>
 
-                            <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                                <div>
-                                    <label class="label" for="urlBase">
-                                        <span class="font-medium">URL Base</span>
-                                    </label>
-                                    <input type="text" class="input w-full" id="urlBase" name="url_base"
-                                           placeholder="/">
-                                    <span class="text-sm opacity-70">URL base for the application</span>
-                                </div>
-
-                                <div>
-                                    <label class="label" for="bindAddress">
-                                        <span class="font-medium">Bind Address</span>
-                                    </label>
-                                    <input type="text" class="input w-full" id="bindAddress" name="bind_address"
-                                           placeholder="0.0.0.0">
-                                    <span class="text-sm opacity-70">Bind address (default: all interfaces)</span>
-                                </div>
-
-                                <div>
-                                    <label class="label" for="port">
-                                        <span class="font-medium">Port</span>
-                                    </label>
-                                    <input type="number" class="input w-full" id="port" name="port" placeholder="8282">
-                                    <span class="text-sm opacity-70">Application port</span>
-                                </div>
-                                <div>
-                                    <label class="label" for="appUrl">
-                                        <span class="font-medium">Application URL</span>
-                                    </label>
-                                    <input type="text" class="input w-full" id="appUrl" name="app_url"
-                                           placeholder="http://192.168.0.1:8282">
-                                    <span class="text-sm opacity-70">Full URL to access to the application</span>
-                                </div>
+                            <h3>File filters</h3>
+                            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                                 <div>
                                     <label class="label" for="minFileSize">
                                         <span class="font-medium">Minimum File Size</span>
@@ -231,13 +202,10 @@
                                 </div>
                             </div>
 
-                            <div class="divider">
-                                <span class="text-lg font-semibold">Virtual Folders</span>
-                            </div>
                             <div class="card bg-base-200">
                                 <div class="card-body">
                                     <div class="space-y-6">
-                                        <h3 class="text-xl font-bold flex items-center mt-8 mb-4">
+                                        <h3 class="flex items-center gap-2">
                                             <i class="bi bi-folder-symlink mr-3 text-info"></i>Virtual Folders
                                             <button type="button" id="addVirtualFolderBtn"
                                                     class="btn btn-sm btn-info ml-auto">
@@ -260,12 +228,11 @@
                             </div>
                         </div>
                     </div>
-                </div>
 
-                <div class="tab-content hidden" data-tab-content="downloads">
+                <div class="settings-section hidden" data-tab-content="downloads">
                     <div class="space-y-6">
                         <h2 class="text-2xl font-bold flex items-center mb-6">
-                            <i class="bi bi-download mr-3 text-info"></i>Download Clients
+                            <i class="bi bi-download mr-3 text-info"></i>Downloads
                         </h2>
 
                         <div class="divider">
@@ -374,10 +341,10 @@
                     </div>
                 </div>
 
-                <div class="tab-content hidden" data-tab-content="providers">
+                <div class="settings-section hidden" data-tab-content="providers">
                     <div class="space-y-6">
                         <h2 class="text-2xl font-bold flex items-center">
-                            <i class="bi bi-collection mr-3 text-secondary"></i>Providers
+                            <i class="bi bi-cloud mr-3 text-secondary"></i>Providers
                         </h2>
 
                         <!-- Provider Sub-tabs -->
@@ -400,7 +367,7 @@
                         <div class="provider-subtab-content" data-provider-tab-content="debrid">
                             <div class="space-y-6">
                                 <div class="flex justify-between items-center">
-                                    <h3 class="text-xl font-semibold flex items-center"></h3>
+                                    <h3>Debrid accounts</h3>
                                     <button type="button" id="addDebridBtn" class="btn btn-secondary btn-sm">
                                         <i class="bi bi-plus mr-2"></i>Add Account
                                     </button>
@@ -523,17 +490,15 @@
                     </div>
                 </div>
 
-                <div class="tab-content hidden" data-tab-content="auth">
+                <div class="settings-section hidden" data-tab-content="auth">
                     <div class="space-y-6">
                         <h2 class="text-2xl font-bold flex items-center mb-6">
-                            <i class="bi bi-download mr-3 text-accent"></i>Authentication Settings
+                            <i class="bi bi-shield-lock mr-3 text-accent"></i>Access
                         </h2>
 
                         <div class="flex justify-between items-start">
                             <div class="flex-1">
-                                <h3 class="text-lg font-semibold mb-2">Authentication Settings</h3>
-                                <p class="text-sm text-base-content/70">Configure username/password authentication and
-                                    API token for programmatic access.</p>
+                                <p>Use <strong>Update authentication</strong> to save access separately. Changing credentials signs you out of all sessions. Keep this tab open to preserve other edits.</p>
                             </div>
                         </div>
 
@@ -542,15 +507,15 @@
                             <h4 class="font-semibold text-base">Web Authentication</h4>
                             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                                 <div>
-                                    <label class="label">
+                                    <label class="label" for="auth-username">
                                         <span class="font-medium">Username</span>
                                     </label>
                                     <input type="text" id="auth-username" name="auth_username" class="input w-full"
-                                           placeholder="Enter username (leave empty to disable auth)">
-                                    <span class="text-sm opacity-70">Leave empty to disable authentication</span>
+                                           placeholder="Enter username" autocomplete="username">
+                                    <span class="text-sm opacity-70">To disable sign-in on a local-only listener, clear all three fields.</span>
                                 </div>
                                 <div>
-                                    <label class="label">
+                                    <label class="label" for="auth-password">
                                         <span class="font-medium">Password</span>
                                     </label>
                                     <div class="password-toggle-container">
@@ -560,10 +525,10 @@
                                             <i class="bi bi-eye"></i>
                                         </button>
                                     </div>
-                                    <span class="text-sm opacity-70">Leave empty to disable authentication</span>
+                                    <span class="text-sm opacity-70">Use 6 to 72 bytes.</span>
                                 </div>
                                 <div>
-                                    <label class="label">
+                                    <label class="label" for="auth-password-confirm">
                                         <span class="font-medium">Confirm Password</span>
                                     </label>
                                     <div class="password-toggle-container">
@@ -576,7 +541,7 @@
                                     <span class="label-text-alt" id="password-match-indicator"></span>
                                 </div>
                                 <div>
-                                    <label class="label">
+                                    <label class="label" for="api-token-display">
                                         <span class="font-medium">Current Token</span>
                                     </label>
                                     <div class="join w-full">
@@ -597,10 +562,11 @@
                                         token</span>
                                 </div>
                             </div>
-                            <div class="flex justify-end items-center mt-5">
-                                <button type="button" id="update-auth-btn" class="btn btn-primary"
+                            <div class="flex flex-wrap gap-2 justify-end items-center mt-5">
+                                <button type="button" id="resetAccess" class="app-button" disabled onclick="configManager.review.resetAccess()">Undo access edits</button>
+                                <button type="button" id="update-auth-btn" class="btn btn-primary" disabled
                                         onclick="updateAuthSettings();">
-                                    <i class="bi bi-shield-check mr-2"></i>Update Authentication
+                                    <i class="bi bi-shield-check mr-2"></i>Update authentication
                                 </button>
                             </div>
                         </div>
@@ -611,12 +577,12 @@
                     </div>
                 </div>
 
-                <div class="tab-content hidden" data-tab-content="arrs">
+                <div class="settings-section hidden" data-tab-content="arrs">
                     <div class="space-y-6">
                         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                             <div>
                                 <h2 class="text-2xl font-bold flex items-center">
-                                    <i class="bi bi-collection mr-3 text-warning"></i>Arr Applications
+                                    <i class="bi bi-collection mr-3 text-warning"></i>Arr apps
                                 </h2>
                                 <p class="text-sm opacity-70 mt-1">Configure each connected Arr service and its import behavior.</p>
                             </div>
@@ -668,10 +634,10 @@
                     </div>
                 </div>
 
-                <div class="tab-content hidden" data-tab-content="notifications">
+                <div class="settings-section hidden" data-tab-content="notifications">
                     <div class="space-y-6">
                         <h2 class="text-2xl font-bold flex items-center mb-6">
-                            <i class="bi bi-bell mr-3 text-warning"></i>Notification Settings
+                            <i class="bi bi-bell mr-3 text-warning"></i>Notifications
                         </h2>
 
                         <div class="card bg-base-200">
@@ -791,10 +757,10 @@
                     </div>
                 </div>
 
-                <div class="tab-content hidden" data-tab-content="mounts">
+                <div class="settings-section hidden" data-tab-content="mounts">
                     <div class="space-y-6">
                         <h2 class="text-2xl font-bold flex items-center mb-6">
-                            <i class="bi bi-hdd-stack mr-3 text-info"></i>Mount Settings
+                            <i class="bi bi-hdd-stack mr-3 text-info"></i>Mount
                         </h2>
 
                         <div>
@@ -850,7 +816,8 @@
                             <span class="text-sm opacity-70">Path where the selected mount will be mounted (e.g., /mnt/dfs)</span>
                         </div>
 
-                        <!-- Sub-tabs for mount types -->
+                        <h3>Backend options</h3>
+                        <p>Inspect any backend here. Only the mount type selected above will run.</p>
                         <div class="border-b border-base-300 mb-6">
                             <nav class="flex gap-4" aria-label="Mount Type Tabs">
                                 <button type="button"
@@ -1321,7 +1288,7 @@
                         </div>
 
                         <!-- External Mount Settings -->
-                        <div class="mount-subtab-content" data-mount-tab-content="external_rclone">
+                        <div class="mount-subtab-content hidden" data-mount-tab-content="external_rclone">
                             <div class="space-y-6">
                                 <div class="flex justify-between items-center">
                                     <h3 class="text-xl font-semibold flex items-center">
@@ -1372,8 +1339,9 @@
                     </div>
                 </div>
 
-                <div class="tab-content hidden" data-tab-content="strm">
+                <div class="settings-section hidden" data-tab-content="strm">
                     <div class="space-y-6">
+                        <h2>STRM library</h2>
                         <div class="alert alert-info">
                             <i class="bi bi-info-circle text-xl"></i>
                             <div>
@@ -1448,8 +1416,9 @@
                     </div>
                 </div>
 
-                <div class="tab-content hidden" data-tab-content="repair">
+                <div class="settings-section hidden" data-tab-content="repair">
                     <div class="space-y-6">
+                        <h2>Repair</h2>
                         <div>
                             <label class="label cursor-pointer justify-start gap-3">
                                 <input type="checkbox" class="checkbox checkbox-lg checkbox-primary"
@@ -1556,11 +1525,19 @@
                         </div>
                     </div>
                 </div>
-
-
+        </form>
+    </div>
+    <dialog class="work-dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+        <div class="work-stack">
+            <h2 id="settingsTitle"></h2>
+            <p id="settingsSections"></p>
+            <p id="settingsEffect" class="work-note warn"></p>
+            <div class="app-actions">
+                <button type="button" class="app-button" id="cancelSettings" autofocus>Cancel</button>
+                <button type="button" class="app-button" id="confirmSettings"></button>
             </div>
         </div>
-    </form>
+    </dialog>
 </div>
 
 <div id="loadingOverlay" class="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 hidden">
@@ -1576,68 +1553,8 @@
 </div>
 
 <script>
-    // Tab Navigation Handler
-    document.addEventListener('DOMContentLoaded', function () {
+    document.addEventListener('DOMContentLoaded', () => {
         window.configManager = new ConfigManager();
-
-        const tabButtons = document.querySelectorAll('.tab-button');
-        const tabContents = document.querySelectorAll('.tab-content');
-
-        // Tab switching function
-        function switchTab(targetTab) {
-
-            // Remove active class from all tabs
-            tabButtons.forEach(btn => {
-                btn.classList.remove('active');
-            });
-
-            // AddOrUpdate active class to clicked tab
-            const activeButton = document.querySelector(`[data-tab="${targetTab}"]`);
-            if (activeButton) {
-                activeButton.classList.add('active');
-            }
-
-            // Hide all tab contents
-            tabContents.forEach(content => {
-                content.classList.add('hidden');
-            });
-
-            // Show selected tab content
-            const activeContent = document.querySelector(`[data-tab-content="${targetTab}"]`);
-            if (activeContent) {
-                activeContent.classList.remove('hidden');
-            }
-
-            // Update URL hash for bookmarking
-            window.location.hash = `tab-${targetTab}`;
-        }
-
-        // AddOrUpdate click handlers to tab buttons
-        tabButtons.forEach(button => {
-            button.addEventListener('click', (e) => {
-                e.preventDefault();
-                const tabId = button.getAttribute('data-tab');
-                switchTab(tabId);
-            });
-        });
-
-        // Handle initial tab based on URL hash
-        const hash = window.location.hash;
-        if (hash.startsWith('#tab-')) {
-            const tabId = hash.replace('#tab-', '');
-            switchTab(tabId);
-        } else {
-            switchTab('general');
-        }
-
-        // Handle browser back/forward
-        window.addEventListener('hashchange', () => {
-            const hash = window.location.hash;
-            if (hash.startsWith('#tab-')) {
-                const tabId = hash.replace('#tab-', '');
-                switchTab(tabId);
-            }
-        });
     });
 
     // Password confirmation validation
@@ -1705,12 +1622,6 @@
                 e.preventDefault();
                 const tabId = button.getAttribute('data-mount-tab');
                 switchMountSubTab(tabId);
-
-                // Also update the radio button to match
-                const correspondingRadio = document.querySelector(`input[name="mount.type"][value="${tabId}"]`);
-                if (correspondingRadio) {
-                    correspondingRadio.checked = true;
-                }
             });
         });
 
@@ -1718,7 +1629,7 @@
         mountTypeRadios.forEach(radio => {
             radio.addEventListener('change', function () {
                 if (this.checked) {
-                    switchMountSubTab(this.value);
+                    if (this.value !== 'none') switchMountSubTab(this.value);
                 }
             });
         });
@@ -1831,7 +1742,7 @@
             return false;
         }
 
-        // Show loading state
+        document.querySelector('[data-tab-content="auth"]').inert = true;
         window.tessarrUtils.setButtonLoading(updateBtn, true, 'Update Authentication');
 
         try {
@@ -1855,6 +1766,7 @@
             // Clear password fields for security
             document.getElementById('auth-password').value = '';
             document.getElementById('auth-password-confirm').value = '';
+            window.configManager.review.accessSaved(username);
 
             return true;
 
@@ -1863,7 +1775,9 @@
             window.tessarrUtils.createToast('Failed to update authentication: ' + error.message, 'error');
             return false;
         } finally {
+            document.querySelector('[data-tab-content="auth"]').inert = false;
             window.tessarrUtils.setButtonLoading(updateBtn, false);
+            updateBtn.disabled = !window.configManager.review.access;
         }
     }
 </script>

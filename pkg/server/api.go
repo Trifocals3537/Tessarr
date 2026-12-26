@@ -898,7 +898,7 @@ func validateRepairConfig(req config.RepairConfig) error {
 		}
 		if req.RecheckInterval != "" {
 			if d, err := utils.ParseDuration(req.RecheckInterval); err != nil || d <= 0 {
-				return errors.New("Repair recheck_interval must be a positive duration")
+				return errors.New("repair recheck_interval must be a positive duration")
 			}
 		}
 		if req.Source != "" && req.Source != config.RepairSourceArr && req.Source != config.RepairSourceManaged {

@@ -15,10 +15,9 @@ import (
 type contextKey string
 
 const (
-	keyAuthenticated contextKey = "keyAuthenticated"
-	modeKey          contextKey = "mode"
-	arrKey           contextKey = "arr"
-	categoryKey      contextKey = "category"
+	modeKey     contextKey = "mode"
+	arrKey      contextKey = "arr"
+	categoryKey contextKey = "category"
 )
 
 func getMode(ctx context.Context) string {
@@ -119,16 +118,18 @@ func (s *SABnzbd) authContext(next http.Handler) http.Handler {
 		category := getCategory(ctx)
 		username, password := r.FormValue("ma_username"), r.FormValue("ma_password")
 		arrs := s.manager.Arr()
-		// Keep a configured client's policy even if it sends a placeholder key.
-		a := arrs.MatchCredentials(category, username, password)
-		if a == nil {
-			cfg := config.Get()
-			keys := r.Form["apikey"]
+		cfg := config.Get()
+		keys := r.Form["apikey"]
+		var a *arr.Arr
+		// Prefer the installation key and resolve routing by category. Clients
+		// with a placeholder key can still use their saved Arr or Tessarr login.
+		if len(keys) == 1 && !cfg.NeedsAuth() && cfg.VerifyAPIToken(keys[0]) {
+			a = arrs.GetOrCreate(category)
+		} else if matched := arrs.MatchCredentials(category, username, password); matched != nil {
+			a = matched
+		} else {
 			requireCredentials := cfg.UseAuth || (httpsecurity.GETMutationNeedsCredentials(r) && isGETAction(r))
-			switch {
-			case len(keys) == 1 && !cfg.NeedsAuth() && cfg.VerifyAPIToken(keys[0]):
-				ctx = context.WithValue(ctx, keyAuthenticated, true)
-			case requireCredentials && !config.VerifyAuth(username, password):
+			if requireCredentials && !config.VerifyAuth(username, password) {
 				http.Error(w, "Invalid SABnzbd API Key or credentials", http.StatusUnauthorized)
 				return
 			}

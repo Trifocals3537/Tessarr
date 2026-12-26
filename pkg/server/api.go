@@ -1363,6 +1363,11 @@ func parseRepairHealthStatus(raw string) (storage.HealthStatus, bool) {
 
 func (s *Server) handleRefreshAPIToken(w http.ResponseWriter, _ *http.Request) {
 	token, err := s.refreshAPIToken()
+	if errors.Is(err, config.ErrRestartRequired) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Wait for the configuration restart to finish before refreshing the token", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to refresh API token")
 		http.Error(w, "Failed to refresh token: "+err.Error(), http.StatusInternalServerError)

@@ -89,8 +89,10 @@ func (s *Server) generateAPIToken() (string, error) {
 
 // refreshAPIToken generates a new API token and saves it
 func (s *Server) refreshAPIToken() (string, error) {
-	if config.Get().GetAuth() == nil {
-		return "", fmt.Errorf("authentication not configured")
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if s.restartPending {
+		return "", config.ErrRestartRequired
 	}
 
 	// Generate new token
@@ -99,8 +101,10 @@ func (s *Server) refreshAPIToken() (string, error) {
 		return "", err
 	}
 
-	_, err = config.Update(func(draft *config.Config) error {
-		if draft.Auth == nil {
+	// A pending cold change from another writer also prevents publication.
+	// Never return a new token until it is active.
+	_, err = config.UpdateLive(func(draft *config.Config) error {
+		if !draft.UseAuth || draft.Auth == nil {
 			return fmt.Errorf("authentication not configured")
 		}
 		draft.Auth.APIToken = token

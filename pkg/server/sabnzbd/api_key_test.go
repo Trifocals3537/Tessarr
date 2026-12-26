@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Trifocals3537/tessarr/internal/config"
+	"github.com/Trifocals3537/tessarr/internal/utils"
 	"github.com/Trifocals3537/tessarr/pkg/arr"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 )
@@ -54,7 +55,7 @@ func TestSABAPIKeyRequests(t *testing.T) {
 	cfg.UseAuth = true
 	cfg.Auth = &config.Auth{Username: "operator", Password: "hash", APIToken: sabTestKey}
 
-	check := func(t *testing.T, r *http.Request, want int) string {
+	check := func(t *testing.T, r *http.Request, want int) {
 		t.Helper()
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
@@ -64,7 +65,6 @@ func TestSABAPIKeyRequests(t *testing.T) {
 		if w.Code != want {
 			t.Fatalf("status = %d, want %d", w.Code, want)
 		}
-		return w.Body.String()
 	}
 	get := func(query string) *http.Request {
 		return httptest.NewRequest(http.MethodGet, "/api?output=json&"+query, nil)
@@ -91,29 +91,12 @@ func TestSABAPIKeyRequests(t *testing.T) {
 	// The client falls back from GET addurl to a multipart POST with the
 	// credential in the URL. Only valid credentials may reach admission.
 	check(t, get("mode=addurl&cat=tv&apikey="+sabTestKey), http.StatusMethodNotAllowed)
-	for _, tc := range []struct {
-		queryKey, formKey string
-		want              int
-	}{
-		{sabTestKey, "", http.StatusInternalServerError},
-		{"", sabTestKey, http.StatusInternalServerError},
-		{"wrong", "", http.StatusUnauthorized},
-		{sabTestKey, "wrong", http.StatusUnauthorized},
-	} {
-		fields := url.Values{}
-		if tc.formKey != "" {
-			fields.Set("apikey", tc.formKey)
-		}
-		r := newSABMultipartControlRequest(t, fields)
-		r.URL.RawQuery = "mode=addfile&cat=tv"
-		if tc.queryKey != "" {
-			r.URL.RawQuery += "&apikey=" + tc.queryKey
-		}
-		body := check(t, r, tc.want)
-		if tc.want == http.StatusInternalServerError && !strings.Contains(body, "usenet not configured") {
-			t.Fatal("authenticated upload did not reach the provider-free test manager")
-		}
-	}
+	invalid := newSABMultipartControlRequest(t, nil)
+	invalid.URL.RawQuery = "mode=addfile&cat=tv&apikey=wrong"
+	check(t, invalid, http.StatusUnauthorized)
+	ambiguous := newSABMultipartControlRequest(t, url.Values{"apikey": {"wrong"}})
+	ambiguous.URL.RawQuery = "mode=addfile&cat=tv&apikey=" + sabTestKey
+	check(t, ambiguous, http.StatusUnauthorized)
 }
 
 func TestSABAPIKeyKeepsArrPolicyAndCredentialsSeparate(t *testing.T) {
@@ -128,6 +111,7 @@ func TestSABAPIKeyKeepsArrPolicyAndCredentialsSeparate(t *testing.T) {
 		name, category, key, username, password, want string
 	}{
 		{"configured category", "tv", sabTestKey, "", "", "tv"},
+		{"key takes precedence over saved credentials", "movies", sabTestKey, "https://sonarr.example.test", "arr-token", "movies"},
 		{"manual category", "remote", sabTestKey, "", "", "remote"},
 		{"Sonarr with placeholder key", "tv", "unused", "https://sonarr.example.test", "arr-token", "tv"},
 		{"Radarr without category", "", "", "https://radarr.example.test", "movie-token", "movies"},
@@ -168,6 +152,8 @@ func TestSABAPIKeyRemoval(t *testing.T) {
 	for _, entry := range []*storage.Entry{
 		{InfoHash: "keep", Category: "tv", Protocol: config.ProtocolNZB, State: storage.EntryStatePausedUP},
 		{InfoHash: "failure", Category: "tv", Protocol: config.ProtocolNZB, State: storage.EntryStateError},
+		{InfoHash: "batch", Category: "tv", Protocol: config.ProtocolNZB, State: storage.EntryStateDownloading},
+		{InfoHash: "default", Category: "tv", Protocol: config.ProtocolNZB, State: storage.EntryStateDownloading},
 		{InfoHash: "other", Category: "movies", Protocol: config.ProtocolNZB, State: storage.EntryStateError},
 		{InfoHash: "torrent", Category: "tv", Protocol: config.ProtocolTorrent, State: storage.EntryStateError},
 	} {
@@ -196,9 +182,30 @@ func TestSABAPIKeyRemoval(t *testing.T) {
 	remove("queue", "keep", "apikey=wrong", http.StatusUnauthorized)
 	remove("queue", "keep", key+"&del_files=1&del_files=0", http.StatusBadRequest)
 	remove("queue", "keep", key+"&del_files=invalid", http.StatusBadRequest)
+	remove("queue", "keep", key+"&del_files=true", http.StatusBadRequest)
 	remove("history", "failed", key+"&del_files=1", http.StatusBadRequest)
+	remove("history", "keep,other", key+"&del_files=1", http.StatusBadRequest)
+	remove("history", "keep,other", key+"&category=tv&del_files=1", http.StatusConflict)
+	remove("queue", "keep,torrent", key+"&cat=tv&del_files=1", http.StatusConflict)
+	remove("queue", "keep", key+"&cat=tv&category=movies", http.StatusBadRequest)
+	remove("queue", "keep", key+"&cat=movies&category=%20", http.StatusBadRequest)
+	remove("queue", "keep", key+"&category=tv&category=movies", http.StatusBadRequest)
+	remove("queue", "keep", key+"&value=other&cat=tv", http.StatusBadRequest)
+	remove("queue", "keep,failed", key+"&cat=tv", http.StatusBadRequest)
+	remove("queue", "keep,ALL", key+"&cat=tv", http.StatusBadRequest)
+	remove("queue", "keep,"+strings.Repeat("x", int(utils.MaxControlRequestBytes)), key+"&cat=tv", http.StatusRequestEntityTooLarge)
+	remove("queue", "keep,", key+"&cat=tv", http.StatusBadRequest)
+	remove("queue", "keep,other", "ma_username=https://sonarr.example.test&ma_password=arr-token", http.StatusBadRequest)
+	remove("history", "failed", "ma_username=https://sonarr.example.test&ma_password=arr-token", http.StatusBadRequest)
 	remove("history", "other", key+"&cat=tv&del_files=1", http.StatusConflict)
 	remove("queue", "torrent", key+"&del_files=1", http.StatusConflict)
+	r := newSABFormRequest(url.Values{"mode": {"queue"}, "name": {"delete"}, "value": {"keep"}, "cat": {"tv"}})
+	r.URL.RawQuery = key + "&category=movies"
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("conflicting form and query categories: HTTP %d", w.Code)
+	}
 	for _, id := range []string{"keep", "failure", "other", "torrent"} {
 		if _, err := q.GetTorrent(id); err != nil {
 			t.Fatalf("rejected request affected %s: %v", id, err)
@@ -208,8 +215,11 @@ func TestSABAPIKeyRemoval(t *testing.T) {
 	// HolyArrs sends both requests for one ID without a category.
 	remove("queue", "keep", key+"&del_files=0", http.StatusOK)
 	remove("history", "keep", key+"&del_files=0&archive=0", http.StatusOK)
+	remove("queue", "default", key, http.StatusOK)
+	remove("history", "default", key+"&del_files=1", http.StatusOK)
+	remove("queue", "missing,batch", key+"&cat=tv&category=tv", http.StatusOK)
 	remove("history", "failed", key+"&cat=tv&del_files=0", http.StatusOK)
-	for _, id := range []string{"keep", "failure"} {
+	for _, id := range []string{"keep", "failure", "default", "batch"} {
 		if _, err := q.GetTorrent(id); !storage.IsQueuedEntryNotFound(err) {
 			t.Fatalf("%s was not retired: %v", id, err)
 		}

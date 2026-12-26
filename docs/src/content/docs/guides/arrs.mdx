@@ -46,8 +46,9 @@ Click **Test** → **Save**
 
 ## For Usenet: Sabnzbd Client
 
-If your downloader only accepts an API key, follow the
-[HolyArrs and API key setup](../usenet/sabnzbd/#holyarrs-and-other-api-key-clients).
+For new connections, use **API Key** with a trusted client. The key also grants
+management access. See the [SABnzbd guide](../usenet/sabnzbd/) for HolyArrs
+setup, token protection and existing username and password options.
 
 If you've configured [Usenet providers](../usenet/overview/), add a Sabnzbd client:
 
@@ -70,8 +71,8 @@ If you've configured [Usenet providers](../usenet/overview/), add a Sabnzbd clie
 | **Host** | `tessarr` (or IP) |
 | **Port** | `8282` |
 | **URL Base** | `/sabnzbd` |
-| **Username** | Arr's host(`http://sonarr:8989`) |
-| **Password** | Arr's token(gotten from Arr's General -> Token) |
+| **API Key** | Your saved Tessarr token (recommended) |
+| **Username / Password** | Leave blank when using the API key |
 | **Category** | `sonarr` / `radarr` |
 | **Priority** | `0` (Normal) |
 

@@ -331,43 +331,29 @@ func syncUsenetDirectoryDefault(rooted *os.Root) error {
 	return nil
 }
 
-// removeOwnedUsenetEntryDirectory recursively removes an existing release only
-// after proving its marker matches the queue entry. A missing release is a
-// clean no-op so pre-action failures remain deletable.
-func removeOwnedUsenetEntryDirectory(downloadRoot string, entry *storage.Entry) error {
+type usenetCleanupMode uint8
+
+const (
+	keepUsenetMedia usenetCleanupMode = iota
+	rollbackUsenetClaim
+	removeUsenetMedia
+)
+
+// A missing release is a clean no-op. The ownership lock spans verification,
+// quarantine and removal so a retry cannot claim the same path mid-cleanup.
+func cleanupUsenetEntryDirectory(downloadRoot string, entry *storage.Entry, mode usenetCleanupMode) error {
 	usenetOwnershipMu.Lock()
 	defer usenetOwnershipMu.Unlock()
 
 	ownership, rootExists, err := acquireUsenetOwnershipLock(downloadRoot, false)
-	if err != nil {
+	if err != nil || !rootExists {
 		return err
 	}
-	if !rootExists {
-		return nil
-	}
-	removeErr := quarantineAndRemoveUsenetEntryLocked(ownership.root, ownership.absolute, entry, false)
+	removeErr := quarantineAndRemoveUsenetEntryLocked(ownership.root, ownership.absolute, entry, mode)
 	if closeErr := ownership.close(); closeErr != nil && removeErr == nil {
 		removeErr = fmt.Errorf("close NZB ownership root: %w", closeErr)
 	}
 	return removeErr
-}
-
-func rollbackUsenetEntryClaim(downloadRoot string, entry *storage.Entry) error {
-	usenetOwnershipMu.Lock()
-	defer usenetOwnershipMu.Unlock()
-
-	ownership, rootExists, err := acquireUsenetOwnershipLock(downloadRoot, false)
-	if err != nil {
-		return err
-	}
-	if !rootExists {
-		return nil
-	}
-	rollbackErr := quarantineAndRemoveUsenetEntryLocked(ownership.root, ownership.absolute, entry, true)
-	if closeErr := ownership.close(); closeErr != nil && rollbackErr == nil {
-		rollbackErr = fmt.Errorf("close NZB ownership root: %w", closeErr)
-	}
-	return rollbackErr
 }
 
 func acquireUsenetOwnershipLock(downloadRoot string, createRoot bool) (*ownershipRoot, bool, error) {
@@ -384,7 +370,8 @@ func acquireUsenetOwnershipLock(downloadRoot string, createRoot bool) (*ownershi
 	return ownership, exists, nil
 }
 
-func quarantineAndRemoveUsenetEntryLocked(rooted *os.Root, absoluteRoot string, entry *storage.Entry, markerOnly bool) error {
+func quarantineAndRemoveUsenetEntryLocked(rooted *os.Root, absoluteRoot string, entry *storage.Entry, mode usenetCleanupMode) error {
+	markerOnly := mode != removeUsenetMedia
 	entryPath, err := safeUsenetEntryDownloadPath(absoluteRoot, entry)
 	if err != nil {
 		return err
@@ -426,18 +413,24 @@ func quarantineAndRemoveUsenetEntryLocked(rooted *os.Root, absoluteRoot string, 
 	}
 	pinnedInfo, statErr := entryRoot.Stat(".")
 	markerOwner, precheckErr := readUsenetOwnerMarker(entryRoot)
-	if statErr != nil {
+	switch {
+	case statErr != nil:
 		precheckErr = fmt.Errorf("stat opened NZB release directory: %w", statErr)
-	} else if !os.SameFile(info, pinnedInfo) {
+	case !os.SameFile(info, pinnedInfo):
 		precheckErr = fmt.Errorf("NZB release directory changed during ownership verification")
-	}
-	if precheckErr == nil && markerOwner != ownerID {
+	case mode == keepUsenetMedia && (os.IsNotExist(precheckErr) || (precheckErr == nil && markerOwner != ownerID)):
+		// A retry can encounter an unowned directory or a later owner's job.
+		// Neither belongs to this keep-files request.
+		return entryRoot.Close()
+	case precheckErr == nil && markerOwner != ownerID:
 		precheckErr = fmt.Errorf("NZB release directory is owned by %q, not %q", markerOwner, ownerID)
 	}
 	if precheckErr == nil && markerOnly {
 		onlyMarker, inspectErr := usenetDirectoryContainsOnlyMarker(entryRoot, true)
 		if inspectErr != nil {
 			precheckErr = inspectErr
+		} else if !onlyMarker && mode == keepUsenetMedia {
+			return entryRoot.Close()
 		} else if !onlyMarker {
 			precheckErr = fmt.Errorf("refusing to roll back non-empty NZB release directory %q", entryPath)
 		}
@@ -557,17 +550,19 @@ func removeUsenetQuarantines(
 			_ = quarantineRoot.Close()
 			return fmt.Errorf("refusing crash-remnant NZB quarantine cleanup: %w", verifyErr)
 		}
-		if err := safepath.RemovePinnedTreeContents(
-			quarantineRoot,
-			safepath.PinnedTreeRemovalOptions{
-				MaxEntries:       usenetDirectoryMaxEntries,
-				MaxDepth:         64,
-				ReadBatch:        usenetDirectoryReadBatch,
-				PreserveTopLevel: usenetOwnerMarkerNames,
-			},
-		); err != nil {
-			_ = quarantineRoot.Close()
-			return fmt.Errorf("empty pinned NZB quarantine %q: %w", quarantineRelative, err)
+		if !markerOnly {
+			if err := safepath.RemovePinnedTreeContents(
+				quarantineRoot,
+				safepath.PinnedTreeRemovalOptions{
+					MaxEntries:       usenetDirectoryMaxEntries,
+					MaxDepth:         64,
+					ReadBatch:        usenetDirectoryReadBatch,
+					PreserveTopLevel: usenetOwnerMarkerNames,
+				},
+			); err != nil {
+				_ = quarantineRoot.Close()
+				return fmt.Errorf("empty pinned NZB quarantine %q: %w", quarantineRelative, err)
+			}
 		}
 		afterContents, err := rooted.Lstat(quarantineRelative)
 		if err != nil || !os.SameFile(pinned, afterContents) {

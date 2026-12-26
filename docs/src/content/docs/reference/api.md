@@ -335,7 +335,9 @@ curl -H "Authorization: Bearer TOKEN" \
 
 ### POST /api/refresh-token
 
-Regenerate API token.
+Regenerate the management token. Update SABnzbd clients that use it as their
+API key. During a pending configuration restart, Tessarr returns HTTP 409
+with `Retry-After` and leaves the current token unchanged. Retry after restart.
 
 ```bash
 curl -X POST \

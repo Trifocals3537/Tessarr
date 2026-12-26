@@ -549,17 +549,20 @@
                                                class="input join-item flex-1 font-mono" placeholder="No token generated"
                                                readonly>
                                         <button type="button" id="copy-token-btn" class="btn btn-outline join-item"
+                                                aria-label="Copy token" title="Copy token"
                                                 onclick="copyAPIToken();">
                                             <i class="bi bi-copy"></i>
                                         </button>
                                         <button type="button" id="refresh-token-btn"
                                                 class="btn btn-outline btn-secondary join-item"
+                                                aria-label="Refresh token" title="Refresh token (replaces the current key)"
                                                 onclick="refreshAPIToken();">
                                             <i class="bi bi-arrow-clockwise"></i>
                                         </button>
                                     </div>
-                                    <span class="text-sm opacity-70">Click refresh to generate or update your API
-                                        token</span>
+                                    <span class="text-sm opacity-70">Use your saved token as the API Key for trusted SABnzbd clients.
+                                        It also grants management access. Refresh replaces the key for all clients.
+                                        Copy the new key before leaving this page.</span>
                                 </div>
                             </div>
                             <div class="flex flex-wrap gap-2 justify-end items-center mt-5">
@@ -1696,8 +1699,11 @@
                 method: 'POST'
             });
 
+            if (response.status === 409) {
+                throw new Error('Wait for the configuration restart to finish and try again.');
+            }
             if (!response.ok) {
-                throw new Error('Failed to refresh token');
+                throw new Error('Check your session and try again.');
             }
 
             const data = await response.json();

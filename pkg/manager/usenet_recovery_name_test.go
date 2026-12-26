@@ -2,93 +2,35 @@ package manager
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"net"
-	"net/http/httptest"
-	"net/textproto"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/Trifocals3537/tessarr/internal/config"
+	"github.com/Trifocals3537/tessarr/internal/testutil/nntptest"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 	"github.com/Trifocals3537/tessarr/pkg/usenet"
 	"github.com/rs/zerolog"
 )
 
-const recoveryNameNZB = `<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
- <file poster="fixture" date="1" subject="&quot;payload.mkv&quot; [1/1] yEnc (1/1)">
-  <groups><group>alt.test</group></groups>
-  <segments><segment bytes="1024" number="1">payload@recovery.invalid</segment></segments>
- </file>
-</nzb>`
-
-var recoveryNameTLSOnce sync.Once
-var recoveryNameTLSCertificate tls.Certificate
-
-const recoveryNameTLSChild = "TESSARR_RECOVERY_NAME_TLS_CHILD"
-
-// SetFallbackRoots changes process-wide trust and cannot be undone. Keep every
-// recovery/admission fixture that needs these roots in its own test process.
-func runNZBRecoveryTLSChild(t *testing.T) bool {
-	t.Helper()
-	if os.Getenv(recoveryNameTLSChild) == t.Name() {
-		return false
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-	defer cancel()
-	child := exec.CommandContext(ctx, executable, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.timeout=80s", "-test.v")
-	child.Env = append(os.Environ(), recoveryNameTLSChild+"="+t.Name())
-	output, err := child.CombinedOutput()
-	if err != nil {
-		t.Fatalf("isolated recovery TLS fixture failed: %v context=%v\n%s", err, ctx.Err(), output)
-	}
-	t.Logf("isolated recovery TLS fixture:\n%s", output)
-	return true
-}
-
 func TestNZBRecoveryTLSFixturePreservesParentTrust(t *testing.T) {
-	if os.Getenv(recoveryNameTLSChild) == t.Name() {
+	if nntptest.InChild(t) {
 		m := newNZBRecoveryNameTestManager(t)
 		admitRecoveryNameNZB(t, m, "Synthetic.nzb")
 		return
 	}
 	t.Run("before", TestStreamClientRejectsUntrustedTLSByDefault)
-	runNZBRecoveryTLSChild(t)
+	nntptest.Isolate(t)
 	t.Run("after", TestStreamClientRejectsUntrustedTLSByDefault)
 }
 
-type nzbRecoveryFixtureOptions struct {
-	statCode  int
-	bodyCodes map[string]int
-}
-
-func newNZBRecoveryNameTestManager(t *testing.T, options ...nzbRecoveryFixtureOptions) *Manager {
+func newNZBRecoveryNameTestManager(t *testing.T, options ...nntptest.Responses) *Manager {
 	t.Helper()
-	childTest := os.Getenv(recoveryNameTLSChild)
-	if childTest == "" || (t.Name() != childTest && !strings.HasPrefix(t.Name(), childTest+"/")) {
-		t.Fatal("recovery TLS fixture requires an isolated test process")
-	}
-	statCode := 223
-	var bodyCodes map[string]int
+	var responses nntptest.Responses
 	if len(options) > 0 {
-		if options[0].statCode != 0 {
-			statCode = options[0].statCode
-		}
-		bodyCodes = options[0].bodyCodes
+		responses = options[0]
 	}
 	config.Reset()
 	t.Cleanup(config.Reset)
@@ -97,92 +39,7 @@ func newNZBRecoveryNameTestManager(t *testing.T, options ...nzbRecoveryFixtureOp
 	m.config.DownloadFolder = t.TempDir()
 	m.config.Usenet.DiskBufferPath = t.TempDir()
 	m.config.Retries = 0
-	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
-	recoveryNameTLSOnce.Do(func() {
-		server := httptest.NewTLSServer(nil)
-		defer server.Close()
-		recoveryNameTLSCertificate = server.TLS.Certificates[0]
-		roots := x509.NewCertPool()
-		roots.AddCert(server.Certificate())
-		x509.SetFallbackRoots(roots)
-	})
-	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{recoveryNameTLSCertificate}, MinVersion: tls.VersionTLS12})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var workers sync.WaitGroup
-	var mu sync.Mutex
-	connections := make(map[net.Conn]bool)
-	closed := false
-	workers.Go(func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			if closed {
-				mu.Unlock()
-				_ = conn.Close()
-				return
-			}
-			connections[conn] = true
-			mu.Unlock()
-			workers.Go(func() {
-				defer func() { _ = conn.Close(); mu.Lock(); delete(connections, conn); mu.Unlock() }()
-				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-				protocol := textproto.NewConn(conn)
-				if protocol.PrintfLine("200 local recovery fixture") != nil {
-					return
-				}
-				for {
-					line, err := protocol.ReadLine()
-					if err != nil {
-						return
-					}
-					fields := strings.Fields(line)
-					if len(fields) == 0 {
-						return
-					}
-					switch strings.ToUpper(fields[0]) {
-					case "STAT":
-						if statCode == 223 {
-							err = protocol.PrintfLine("223 0 %s", fields[len(fields)-1])
-						} else {
-							err = protocol.PrintfLine("%d synthetic probe failure", statCode)
-						}
-					case "DATE":
-						err = protocol.PrintfLine("111 20260101000000")
-					case "BODY":
-						code := bodyCodes[strings.Trim(fields[len(fields)-1], "<>")]
-						if code == 0 {
-							code = 500
-						}
-						err = protocol.PrintfLine("%d synthetic header failure", code)
-					case "QUIT":
-						_ = protocol.PrintfLine("205 bye")
-						return
-					default:
-						err = protocol.PrintfLine("500 unexpected fixture command")
-					}
-					if err != nil {
-						return
-					}
-				}
-			})
-		}
-	})
-	t.Cleanup(func() {
-		_ = listener.Close()
-		mu.Lock()
-		closed = true
-		for conn := range connections {
-			_ = conn.Close()
-		}
-		mu.Unlock()
-		workers.Wait()
-	})
-	m.config.Usenet.Providers = []config.UsenetProvider{{Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, SSL: true, MaxConnections: 1}}
+	m.config.Usenet.Providers = []config.UsenetProvider{nntptest.Start(t, responses)}
 	u, err := usenet.New()
 	if err != nil {
 		t.Fatal(err)
@@ -202,7 +59,7 @@ func newNZBRecoveryNameTestManager(t *testing.T, options ...nzbRecoveryFixtureOp
 
 func admitRecoveryNameNZB(t *testing.T, m *Manager, filename string) *storage.Entry {
 	t.Helper()
-	req := NewNZBRequest(filename, m.config.DownloadFolder, []byte(recoveryNameNZB), m.arr.GetOrCreate("tv"), config.DownloadActionDownload, "", ImportTypeSABnzbd, true)
+	req := NewNZBRequest(filename, m.config.DownloadFolder, []byte(nntptest.NZB), m.arr.GetOrCreate("tv"), config.DownloadActionDownload, "", ImportTypeSABnzbd, true)
 	id, err := m.AddNewNZB(m.ctx, req)
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +72,7 @@ func admitRecoveryNameNZB(t *testing.T, m *Manager, filename string) *storage.En
 }
 
 func TestQueuedNZBRecoveryPreservesCanonicalNameAndOutput(t *testing.T) {
-	if runNZBRecoveryTLSChild(t) {
+	if nntptest.Isolate(t) {
 		return
 	}
 	for _, tc := range []struct {
@@ -328,7 +185,7 @@ func TestQueuedNZBRecoveryPreservesCanonicalNameAndOutput(t *testing.T) {
 }
 
 func TestQueuedNZBRecoveryRejectsUnsafePlacementBeforeChangingArtifacts(t *testing.T) {
-	if runNZBRecoveryTLSChild(t) {
+	if nntptest.Isolate(t) {
 		return
 	}
 	for _, scenario := range []string{"different output", "different save root", "unsafe name", "previously shortened name"} {
@@ -377,7 +234,7 @@ func TestQueuedNZBRecoveryRejectsUnsafePlacementBeforeChangingArtifacts(t *testi
 }
 
 func TestQueuedNZBRecoveryCancellationPreservesSourceAndIdentity(t *testing.T) {
-	if runNZBRecoveryTLSChild(t) {
+	if nntptest.Isolate(t) {
 		return
 	}
 	m := newNZBRecoveryNameTestManager(t)
@@ -409,7 +266,7 @@ func TestReparseNZBRejectsInvalidCanonicalIdentityWithoutIO(t *testing.T) {
 		// An uninitialized client would panic if invalid identity reached any
 		// network/storage operation instead of failing before parsing.
 		u := &usenet.Usenet{}
-		if _, _, err := u.ReparseWithID(context.Background(), tc.id, tc.name, []byte(recoveryNameNZB), "tv"); err == nil {
+		if _, _, err := u.ReparseWithID(context.Background(), tc.id, tc.name, []byte(nntptest.NZB), "tv"); err == nil {
 			t.Fatalf("invalid canonical identity accepted: %+v", tc)
 		}
 	}

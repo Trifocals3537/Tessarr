@@ -306,7 +306,7 @@ func TestRollbackUsenetEntryClaimAcceptsLegacyMarkerOnlyDirectory(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	if err := rollbackUsenetEntryClaim(root, entry); err != nil {
+	if err := cleanupUsenetEntryDirectory(root, entry, rollbackUsenetClaim); err != nil {
 		t.Fatalf("legacy marker-only rollback failed: %v", err)
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
@@ -512,8 +512,8 @@ func TestRemoveOwnedUsenetEntryRefusesVisibleAndQuarantineAmbiguity(t *testing.T
 		t.Fatal(err)
 	}
 
-	if err := removeOwnedUsenetEntryDirectory(root, entry); err == nil {
-		t.Fatal("removeOwnedUsenetEntryDirectory() accepted ambiguous replacement state")
+	if err := cleanupUsenetEntryDirectory(root, entry, removeUsenetMedia); err == nil {
+		t.Fatal("cleanupUsenetEntryDirectory() accepted ambiguous replacement state")
 	}
 	assertManagerFileContents(t, quarantineSentinel, "original")
 	assertManagerFileContents(t, replacementSentinel, "replacement")
@@ -539,7 +539,7 @@ func TestRemoveOwnedUsenetEntryCleansMatchingCrashQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := removeOwnedUsenetEntryDirectory(root, entry); err != nil {
+	if err := cleanupUsenetEntryDirectory(root, entry, removeUsenetMedia); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(quarantine); !os.IsNotExist(err) {
@@ -579,7 +579,7 @@ func TestRemoveOwnedUsenetEntryCleansLegacyCrashQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := removeOwnedUsenetEntryDirectory(root, entry); err != nil {
+	if err := cleanupUsenetEntryDirectory(root, entry, removeUsenetMedia); err != nil {
 		t.Fatalf("legacy NZB quarantine recovery failed: %v", err)
 	}
 	if _, err := os.Lstat(legacyQuarantine); !os.IsNotExist(err) {
@@ -644,8 +644,8 @@ func TestDeleteEntryFilesPropagatesTorrentRemoveFailure(t *testing.T) {
 		Name:     "release",
 		SavePath: filepath.Join(root, "invalid\x00path"),
 	}
-	if err := (&Queue{}).deleteEntryFiles(entry); err == nil {
-		t.Fatal("deleteEntryFiles() swallowed torrent removal failure")
+	if err := (&Queue{}).cleanupEntryFiles(entry, false); err == nil {
+		t.Fatal("cleanupEntryFiles() swallowed torrent removal failure")
 	}
 }
 
@@ -707,7 +707,7 @@ func TestDeleteNZBEntryFilesRemovesOnlyContainedPaths(t *testing.T) {
 	entry.Magnet = stagedFile
 
 	queue := &Queue{}
-	if err := queue.deleteNZBEntryFiles(downloadRoot, metadataRoot, entry); err != nil {
+	if err := queue.cleanupNZBEntryFiles(downloadRoot, metadataRoot, entry, removeUsenetMedia); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(entryPath); !os.IsNotExist(err) {
@@ -715,6 +715,42 @@ func TestDeleteNZBEntryFilesRemovesOnlyContainedPaths(t *testing.T) {
 	}
 	if _, err := os.Stat(stagedFile); !os.IsNotExist(err) {
 		t.Fatalf("staged NZB still exists: %v", err)
+	}
+}
+
+func TestKeepNZBMediaPreservesDanglingLink(t *testing.T) {
+	root, metadata := t.TempDir(), t.TempDir()
+	entry := normalNZBEntry(root)
+	dir, _, err := claimUsenetEntryDirectory(root, entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "episode.mkv")
+	target := filepath.Join(t.TempDir(), "unavailable.mkv")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := (&Queue{}).cleanupNZBEntryFiles(root, metadata, entry, keepUsenetMedia); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(link); err != nil || got != target {
+		t.Fatalf("keep-files cleanup changed a dangling media link: %v", err)
+	}
+}
+
+func TestKeepNZBMediaPreservesNewOwnersEmptyClaim(t *testing.T) {
+	root := t.TempDir()
+	old := normalNZBEntry(root)
+	current := normalNZBEntry(root)
+	current.InfoHash = "44444444-4444-4444-8444-444444444444"
+	if _, _, err := claimUsenetEntryDirectory(root, current); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupUsenetEntryDirectory(root, old, keepUsenetMedia); err != nil {
+		t.Fatal(err)
+	}
+	if _, fresh, err := claimUsenetEntryDirectory(root, current); err != nil || fresh {
+		t.Fatalf("retry displaced the current owner's claim: %v", err)
 	}
 }
 
@@ -734,8 +770,8 @@ func TestDeleteNZBEntryFilesRefusesWrongOwner(t *testing.T) {
 
 	wrongOwner := normalNZBEntry(downloadRoot)
 	wrongOwner.InfoHash = "wrong-owner"
-	if err := (&Queue{}).deleteNZBEntryFiles(downloadRoot, metadataRoot, wrongOwner); err == nil {
-		t.Fatal("deleteNZBEntryFiles() accepted a wrong owner")
+	if err := (&Queue{}).cleanupNZBEntryFiles(downloadRoot, metadataRoot, wrongOwner, removeUsenetMedia); err == nil {
+		t.Fatal("cleanupNZBEntryFiles() accepted a wrong owner")
 	}
 	assertManagerFileContents(t, sentinel, "preserve")
 }
@@ -752,8 +788,8 @@ func TestDeleteNZBEntryFilesRefusesMissingOwnerMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := (&Queue{}).deleteNZBEntryFiles(downloadRoot, metadataRoot, entry); err == nil {
-		t.Fatal("deleteNZBEntryFiles() accepted a missing owner marker")
+	if err := (&Queue{}).cleanupNZBEntryFiles(downloadRoot, metadataRoot, entry, removeUsenetMedia); err == nil {
+		t.Fatal("cleanupNZBEntryFiles() accepted a missing owner marker")
 	}
 	assertManagerFileContents(t, sentinel, "preserve")
 }
@@ -768,7 +804,7 @@ func TestDeleteNZBEntryFilesAllowsMissingReleaseDirectory(t *testing.T) {
 	}
 	entry.Magnet = stagedFile
 
-	if err := (&Queue{}).deleteNZBEntryFiles(downloadRoot, metadataRoot, entry); err != nil {
+	if err := (&Queue{}).cleanupNZBEntryFiles(downloadRoot, metadataRoot, entry, removeUsenetMedia); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(stagedFile); !os.IsNotExist(err) {
@@ -792,8 +828,8 @@ func TestDeleteNZBEntryFilesFailsClosedOnUnsafePath(t *testing.T) {
 	entry := normalNZBEntry(downloadRoot)
 	entry.SavePath = outside
 	entry.Magnet = stagedFile
-	if err := (&Queue{}).deleteNZBEntryFiles(downloadRoot, metadataRoot, entry); err == nil {
-		t.Fatal("deleteNZBEntryFiles() accepted an outside SavePath")
+	if err := (&Queue{}).cleanupNZBEntryFiles(downloadRoot, metadataRoot, entry, removeUsenetMedia); err == nil {
+		t.Fatal("cleanupNZBEntryFiles() accepted an outside SavePath")
 	}
 	assertManagerFileContents(t, outsideSentinel, "outside")
 	assertManagerFileContents(t, stagedFile, "nzb")
@@ -816,8 +852,8 @@ func TestDeleteNZBEntryFilesRejectsSymlinkTarget(t *testing.T) {
 	if err := os.Symlink(outside, entry.DownloadPath()); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if err := (&Queue{}).deleteNZBEntryFiles(downloadRoot, metadataRoot, entry); err == nil {
-		t.Fatal("deleteNZBEntryFiles() accepted a symlink target")
+	if err := (&Queue{}).cleanupNZBEntryFiles(downloadRoot, metadataRoot, entry, removeUsenetMedia); err == nil {
+		t.Fatal("cleanupNZBEntryFiles() accepted a symlink target")
 	}
 	assertManagerFileContents(t, outsideSentinel, "outside")
 }

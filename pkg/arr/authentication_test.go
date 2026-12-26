@@ -4,8 +4,35 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Trifocals3537/tessarr/internal/config"
 	"github.com/puzpuzpuz/xsync/v4"
 )
+
+func TestSyncFromConfigKeepsHostAndCredentialTogether(t *testing.T) {
+	s := &Storage{arrs: xsync.NewMap[string, *Arr]()}
+	original := New("tv", "https://old.test", "old-token", false, nil, "", "manual")
+	s.AddOrUpdate(original)
+	s.AddOrUpdate(New("removed", "https://removed.test", "removed-token", false, nil, "", ""))
+	discovered := New("discovered", "https://discovered.test", "other-token", false, nil, "", "auto")
+	s.AddOrUpdate(discovered)
+	s.SyncFromConfig([]config.Arr{{Name: "tv", Host: "https://sonarr.test", Token: "new-token", SkipRepair: true}})
+
+	if got := s.MatchCredentials("tv", "https://sonarr.test", "new-token"); got == nil || got.Type != Sonarr || !got.SkipRepair {
+		t.Fatalf("edited connection did not become active: %+v", got)
+	}
+	if original.Token != "old-token" || original.Host != "https://old.test" ||
+		s.MatchCredentials("tv", original.Host, "new-token") != nil ||
+		s.MatchCredentials("tv", "https://sonarr.test", original.Token) != nil {
+		t.Fatal("update mixed old and new connection details")
+	}
+	if s.Get("removed") != nil || s.Get("discovered") != discovered {
+		t.Fatal("sync should remove omitted manual connections and retain discovered ones")
+	}
+	s.SyncFromConfig(nil)
+	if s.Get("tv") != nil {
+		t.Fatal("last configured connection survived removal")
+	}
+}
 
 func TestConstantTimeStringEqual(t *testing.T) {
 	tests := []struct {

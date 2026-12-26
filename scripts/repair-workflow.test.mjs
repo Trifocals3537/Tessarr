@@ -8,7 +8,7 @@ await import('../pkg/server/assets/js/dashboard.js');
 function fixture() {
     const manager = Object.create(window.RepairManager.prototype);
     const row = {
-        entry_name: 'Movie #1', owner_info_hash: 'first', status: 'broken',
+        entry_name: 'Movie #1', owner_info_hash: 'first', status: 'broken', replacement_revision: 'review-1',
         last_checked_at: '2026-01-01T12:00:00Z',
         broken_files: [{file_name: 'movie.mkv', arr_name: 'Movies', arr_file_id: 11}]
     };
@@ -29,7 +29,7 @@ test('replacement requires an exact active name, current broken evidence and a l
     const {manager, row} = fixture();
     const ineligible = [
         {dirty:true}, {archived:true}, {cleared:true}, {status:'repairing'}, {status:'healthy'},
-        {entry_name:''}, {entry_name:' '}, {entry_name:' other '}, {broken_files:[]},
+        {entry_name:''}, {entry_name:' '}, {entry_name:' other '}, {broken_files:[]}, {replacement_revision:''},
         {broken_files:[{arr_file_id:11}]}, {broken_files:[{arr_name:'Movies'}]}
     ].map(update => ({...row, ...update}));
     manager.entries.push(...ineligible);
@@ -38,11 +38,11 @@ test('replacement requires an exact active name, current broken evidence and a l
     assert.deepEqual(manager.eligibleEntries(), []);
 });
 
-test('replacement posts only reviewed names, including when other entries become eligible', async () => {
+test('replacement binds each reviewed name to its server revision and excludes newly eligible entries', async () => {
     const {manager, row, sent, fields} = fixture();
     manager.fetchJSON = async () => [structuredClone(row), {...row, entry_name:'Other'}];
     await manager.replaceEntries();
-    assert.deepEqual(sent, [{url:'/gateway/api/repair/fix',body:{names:[row.entry_name]}}]);
+    assert.deepEqual(sent, [{url:'/gateway/api/repair/fix/reviewed',body:{reviews:{[row.entry_name]:'review-1'}}}]);
     assert.equal(fields.replacementDialog.open, false);
 });
 
@@ -51,14 +51,24 @@ test('empty, changed, dismissed and stale replacement reviews send no request to
     manager.review = [];
     await manager.replaceEntries();
     manager.review = [row];
-    for (const change of [{dirty:true}, {owner_info_hash:'other'}, {broken_files:[{arr_name:'Movies',arr_file_id:99}]}]) {
+    for (const change of [{dirty:true}, {replacement_revision:'rechecked'}, {owner_info_hash:'other'}, {broken_files:[{arr_name:'Movies',arr_file_id:99}]}]) {
         manager.fetchJSON = async () => [{...row,...change}];
         await manager.replaceEntries();
     }
-    assert.equal(errors.length,3);
+    assert.equal(errors.length,4);
     manager.fetchJSON = async () => { fields.replacementDialog.close(); return [row]; };
     await manager.replaceEntries();
     assert.equal(sent.length,0);
+});
+
+test('a server conflict keeps the review open and never retries by name', async () => {
+    const {manager, fields, errors} = fixture();
+    const requests = [];
+    manager.post = async url => { requests.push(url); throw new Error('Files changed. Review again.'); };
+    await manager.replaceEntries();
+    assert.deepEqual(requests, ['/gateway/api/repair/fix/reviewed']);
+    assert.equal(fields.replacementDialog.open, true);
+    assert.deepEqual(errors, ['Files changed. Review again.']);
 });
 
 test('library and media rechecks send explicit independent scopes', () => {

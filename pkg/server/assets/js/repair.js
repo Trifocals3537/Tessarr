@@ -244,10 +244,9 @@ class RepairManager {
         if (focus) $(focus)?.focus({preventScroll: true});
     }
 
-    // The repair service can replace only clean, broken records with an Arr
-    // file reference. Empty names would mean "all" to the legacy endpoint.
+    // Only a versioned, linked file can be confirmed for replacement.
     replaceable(h) {
-        return !!h.entry_name && h.entry_name.trim() === h.entry_name && !h.dirty && !h.cleared && !h.archived &&
+        return !!h.replacement_revision && !!h.entry_name && h.entry_name.trim() === h.entry_name && !h.dirty && !h.cleared && !h.archived &&
             h.status === 'broken' && !this.pending.has(h.entry_name) &&
             h.broken_files?.some(file => file.arr_name && file.arr_file_id > 0);
     }
@@ -404,7 +403,8 @@ class RepairManager {
         const byName = new Map(current.map(h => [h.entry_name, h]));
         return this.review.every(before => {
             const now = byName.get(before.entry_name);
-            return now && this.replaceable(now) && now.owner_info_hash === before.owner_info_hash &&
+            return now && this.replaceable(now) && now.replacement_revision === before.replacement_revision &&
+                now.owner_info_hash === before.owner_info_hash &&
                 now.last_checked_at === before.last_checked_at && now.fingerprint === before.fingerprint &&
                 JSON.stringify(now.broken_files) === JSON.stringify(before.broken_files);
         });
@@ -420,16 +420,16 @@ class RepairManager {
             if (this.review.some(h => !this.entries.includes(h) || !this.replaceable(h))) {
                 throw new Error('The check results changed. Close this review and refresh before trying again.');
             }
-            const names = this.review.map(h => h.entry_name);
             const review = this.review;
-            // This API accepts names. Abort if another check has changed the
-            // files, ownership, or Arr associations since the operator reviewed them.
+            // Catch changes here for immediate feedback. The server checks
+            // the same revisions again when it selects the files to replace.
             const current = await this.fetchJSON(this.api + '/repair/health?status=broken');
             if (!dialog.open || this.review !== review) return;
             if (this.latestStatus.active_run || this.statusFailed || !this.matchesReview(current)) {
                 throw new Error('The files or their Arr links changed. Close this review and refresh before trying again.');
             }
-            await this.post(this.api + '/repair/fix', {names});
+            const reviews = Object.fromEntries(review.map(h => [h.entry_name, h.replacement_revision]));
+            await this.post(this.api + '/repair/fix/reviewed', {reviews});
             dialog.close();
             this.toast('Replacement requested. Check run history for the outcome.', 'info');
             await this.loadStatus();

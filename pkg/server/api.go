@@ -836,15 +836,16 @@ func (s *Server) handleConfigChange(w http.ResponseWriter, r *http.Request, prev
 		if err := logger.SetLevel(result.Active.LogLevel); err != nil {
 			s.logger.Error().Err(err).Msg("Failed to apply log level after live update")
 		}
-		s.manager.Arr().SyncFromConfig(result.Active.Arrs)
+		if !reflect.DeepEqual(result.Previous.Arrs, result.Active.Arrs) {
+			s.manager.Arr().SyncFromConfig(result.Active.Arrs)
+		}
 		if strmChanged && s.manager.Strm() != nil {
 			s.manager.Strm().SweepAsync("config_change")
 		}
-		// Reschedule/reapply the repair sweep if its settings changed.
-		if svc := s.manager.Repair(); svc != nil {
-			if err := svc.ApplyConfig(); err != nil {
-				s.logger.Warn().Err(err).Msg("Failed to apply repair config after live update")
-			}
+		if err := s.applyRepairChange(result); err != nil {
+			s.logger.Error().Err(err).Msg("Failed to apply repair config after live update")
+			http.Error(w, "Settings saved, but Repair could not apply them. Check the Repair schedule and logs.", http.StatusInternalServerError)
+			return
 		}
 	}
 
@@ -870,11 +871,55 @@ func validateConfigUpdate(candidate *config.Config) error {
 	if err := candidate.ValidateDeployment(); err != nil {
 		return fmt.Errorf("deployment safety check: %w", err)
 	}
-	return nil
+	for _, a := range candidate.Arrs {
+		if utils.ValidateURL(a.Host) != nil || strings.TrimSpace(a.Token) == "" {
+			return errors.New("invalid Arr host or API token")
+		}
+	}
+	return validateRepairConfig(candidate.Repair)
 }
 
 func (s *Server) handleGetRepairConfig(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, config.Get().Repair, http.StatusOK)
+}
+
+func validateRepairConfig(req config.RepairConfig) error {
+	if req.Enabled {
+		if strings.TrimSpace(req.Schedule) == "" {
+			return errors.New("schedule is required when Repair is enabled")
+		}
+		if _, err := utils.ConvertToJobDef(req.Schedule); err != nil {
+			return fmt.Errorf("invalid Repair schedule: %w", err)
+		}
+		if stop := strings.TrimSpace(req.StopSchedule); stop != "" {
+			if _, err := utils.ConvertToJobDef(stop); err != nil {
+				return fmt.Errorf("invalid Repair stop schedule: %w", err)
+			}
+		}
+		if req.RecheckInterval != "" {
+			if d, err := utils.ParseDuration(req.RecheckInterval); err != nil || d <= 0 {
+				return errors.New("Repair recheck_interval must be a positive duration")
+			}
+		}
+		if req.Source != "" && req.Source != config.RepairSourceArr && req.Source != config.RepairSourceManaged {
+			return errors.New("invalid Repair source (must be 'arr' or 'managed')")
+		}
+	}
+	if req.NNTPConnectionPercent < 0 || req.NNTPConnectionPercent > 100 {
+		return errors.New("invalid nntp_connection_percent (must be between 0 and 100)")
+	}
+	return nil
+}
+
+func (s *Server) applyRepairChange(result config.UpdateResult) error {
+	// ApplyConfig stops active work before registering the new schedule.
+	if reflect.DeepEqual(result.Previous.Repair, result.Active.Repair) {
+		return nil
+	}
+	if svc := s.manager.Repair(); svc != nil {
+		return svc.ApplyConfig()
+	}
+	return nil
 }
 
 func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request) {
@@ -883,29 +928,8 @@ func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	if req.Enabled {
-		if strings.TrimSpace(req.Schedule) == "" {
-			http.Error(w, "Schedule is required when repair is enabled", http.StatusBadRequest)
-			return
-		}
-		if _, err := utils.ConvertToJobDef(req.Schedule); err != nil {
-			http.Error(w, fmt.Sprintf("Invalid schedule: %v", err), http.StatusBadRequest)
-			return
-		}
-		if req.RecheckInterval != "" {
-			if _, err := utils.ParseDuration(req.RecheckInterval); err != nil {
-				http.Error(w, fmt.Sprintf("Invalid recheck_interval: %v", err), http.StatusBadRequest)
-				return
-			}
-		}
-		if req.Source != "" && req.Source != config.RepairSourceArr && req.Source != config.RepairSourceManaged {
-			http.Error(w, "Invalid source (must be 'arr' or 'managed')", http.StatusBadRequest)
-			return
-		}
-	}
-	if req.NNTPConnectionPercent < 0 || req.NNTPConnectionPercent > 100 {
-		http.Error(w, "Invalid nntp_connection_percent (must be between 0 and 100)", http.StatusBadRequest)
+	if err := validateRepairConfig(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -924,12 +948,10 @@ func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if svc := s.manager.Repair(); svc != nil {
-		if err := svc.ApplyConfig(); err != nil {
-			s.logger.Warn().Err(err).Msg("Failed to apply repair config")
-			http.Error(w, "Saved, but failed to apply: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
+	if err := s.applyRepairChange(result); err != nil {
+		s.logger.Warn().Err(err).Msg("Failed to apply repair config")
+		http.Error(w, "Saved, but failed to apply: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	utils.JSONResponse(w, result.Active.Repair, http.StatusOK)
@@ -1094,14 +1116,19 @@ func (s *Server) handleClearRepairRuns(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+type entryHealthResponse struct {
+	*storage.EntryHealth
+	ReplacementRevision string `json:"replacement_revision,omitempty"`
+}
+
 func (s *Server) handleListEntryHealth(w http.ResponseWriter, r *http.Request) {
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
-	out := make([]*storage.EntryHealth, 0)
+	out := make([]entryHealthResponse, 0)
 	err := s.manager.Storage().ForEachEntryHealth(func(state *storage.EntryHealth) error {
 		if statusFilter != "" && string(state.Status) != statusFilter {
 			return nil
 		}
-		out = append(out, state)
+		out = append(out, entryHealthResponse{state, manager.ReplacementRevision(state)})
 		return nil
 	})
 	if err != nil {
@@ -1125,7 +1152,7 @@ func (s *Server) handleGetEntryHealth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Entry health not found", http.StatusNotFound)
 		return
 	}
-	utils.JSONResponse(w, state, http.StatusOK)
+	utils.JSONResponse(w, entryHealthResponse{state, manager.ReplacementRevision(state)}, http.StatusOK)
 }
 
 func (s *Server) handleRecheckMedia(w http.ResponseWriter, r *http.Request) {
@@ -1188,6 +1215,28 @@ func (s *Server) handleRecheckEntry(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, state, http.StatusOK)
 }
 
+func (s *Server) handleFixReviewed(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reviews map[string]string `json:"reviews"`
+	}
+	// Batches may include the full list of broken entries.
+	if err := utils.DecodeJSONRequestBounded(w, r, &req, 4<<20); err != nil {
+		if utils.IsRequestTooLarge(err) {
+			http.Error(w, "Selection too large. Review fewer entries.", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "Invalid replacement review", http.StatusBadRequest)
+		return
+	}
+	svc := s.manager.Repair()
+	if svc == nil {
+		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	run, err := svc.FixReviewed(s.manager.Context(), req.Reviews)
+	writeFixResponse(w, run, err)
+}
+
 // handleFixBroken kicks off the Arr delete + re-search pass on currently
 // broken entries. Body: {"names": ["...", ...]}. Empty/missing names ⇒ fix
 // every broken entry in storage.
@@ -1208,9 +1257,13 @@ func (s *Server) handleFixBroken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run, err := svc.FixBroken(s.manager.Context(), req.Names)
+	writeFixResponse(w, run, err)
+}
+
+func writeFixResponse(w http.ResponseWriter, run *storage.RepairRun, err error) {
 	if err != nil {
 		status := http.StatusBadRequest
-		if strings.Contains(err.Error(), "already running") {
+		if errors.Is(err, manager.ErrReplacementChanged) || strings.Contains(err.Error(), "already running") {
 			status = http.StatusConflict
 		}
 		http.Error(w, err.Error(), status)

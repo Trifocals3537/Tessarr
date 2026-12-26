@@ -26,7 +26,7 @@ func ConvertToJobDef(interval string) (gocron.JobDefinition, error) {
 		return gocron.CronJob(interval, false), nil
 	}
 
-	if dur, err := ParseDuration(interval); err == nil {
+	if dur, err := ParseDuration(interval); err == nil && dur > 0 {
 		return gocron.DurationJob(dur), nil
 	}
 

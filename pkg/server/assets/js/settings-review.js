@@ -55,6 +55,9 @@ class SettingsReview {
             else if (this.invalid) this.showInvalid();
             else this.check(true);
         });
+        window.addEventListener('focus', () => {
+            if (!r.settingsSignIn.hidden && this.dirty && !this.access) this.check(true);
+        });
         window.addEventListener('beforeunload', e => {
             if (!this.dirty) return;
             e.preventDefault();
@@ -187,6 +190,7 @@ class SettingsReview {
         this.access = access;
         this.markSections(patch, access);
         this.dirty = !!this.sections;
+        r.settingsSignIn.hidden = true;
         r['update-auth-btn'].disabled = r.resetAccess.disabled = !access;
         r.editAccess.hidden = !access;
         r.checkSettings.hidden = !invalid || access;
@@ -209,7 +213,8 @@ class SettingsReview {
             const response = await window.tessarrUtils.fetcher('/api/config/preview', {
                 method: 'PATCH', body, signal: controller.signal
             });
-            if (response.redirected) throw new Error();
+            if (controller.signal.aborted) return;
+            if (response.status === 401 || response.redirected) return this.signInRequired();
             if (!response.ok) {
                 const message = response.status === 400 ? await response.text() : '';
                 if (controller.signal.aborted) return;
@@ -228,6 +233,11 @@ class SettingsReview {
         } catch {
             if (!controller.signal.aborted) this.unavailable();
         }
+    }
+
+    signInRequired() {
+        this.unavailable('Sign in with your current credentials, then return here to continue. Your edits are still in this tab.');
+        this.refs.settingsSignIn.hidden = false;
     }
 
     unavailable(message) {
@@ -270,7 +280,11 @@ class SettingsReview {
         try {
             const response = await window.tessarrUtils.fetcher(this.restart ? '/api/config' : '/api/config?restart=deny',
                 {method: 'PATCH', body: this.body});
-            if (response.redirected) throw new Error();
+            if (response.status === 401 || response.redirected) {
+                this.saving = this.form.inert = r.discardSettings.disabled = false;
+                this.signInRequired();
+                return;
+            }
             if (!response.ok) throw new Error(await response.text());
             const result = await response.json();
             if (result.status !== 'success') throw new Error();
@@ -292,8 +306,9 @@ class SettingsReview {
         } catch (error) {
             this.saving = this.form.inert = r.discardSettings.disabled = false;
             this.unavailable(error.message || 'Could not confirm the save. Check again before retrying.');
+        } finally {
+            this.manager.refs.loadingOverlay.classList.add('hidden');
         }
-        this.manager.refs.loadingOverlay.classList.add('hidden');
     }
 }
 

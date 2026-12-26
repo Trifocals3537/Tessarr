@@ -318,7 +318,8 @@ class ConfigManager {
     }
 
     populateMountSettings(mountConfig) {
-        if (!mountConfig) return;
+        // A mountless Usenet installation omits the entire mount object.
+        mountConfig ??= {};
 
         // Handle mount type radio buttons
         const mountType = mountConfig.type || 'none';

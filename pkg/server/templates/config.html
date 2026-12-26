@@ -19,6 +19,7 @@
         </div>
         <div class="app-actions">
             <a id="editAccess" href="#tab-auth" class="app-button" hidden>Review access</a>
+            <a id="settingsSignIn" href="{{.URLBase}}login" class="app-button" target="_blank" rel="noopener" hidden>Sign in (new tab)</a>
             <button type="button" id="checkSettings" class="app-button" hidden>Check again</button>
             <button type="button" id="discardSettings" class="app-button" disabled>Discard</button>
             <button type="submit" form="configForm" id="saveSettings" class="app-button app-primary" disabled>Save changes</button>
@@ -497,7 +498,7 @@
 
                         <div class="flex justify-between items-start">
                             <div class="flex-1">
-                                <p>Save the username and password separately with <strong>Update authentication</strong>. Changes apply immediately.</p>
+                                <p>Use <strong>Update authentication</strong> to save access separately. Changing credentials signs you out of all sessions. Keep this tab open to preserve other edits.</p>
                             </div>
                         </div>
 

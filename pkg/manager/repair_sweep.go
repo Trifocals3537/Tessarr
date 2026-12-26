@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -34,11 +35,12 @@ import (
 // straight after, bounding resident entry bodies to the in-flight worker count
 // rather than the whole store.
 type candidate struct {
-	name       string
-	item       *storage.EntryItem
-	arrName    string
-	arrKind    storage.ArrKind
-	contentMap map[string]arr.ContentFile // file_name -> Arr metadata when source=arr
+	name           string
+	item           *storage.EntryItem
+	arrName        string
+	arrKind        storage.ArrKind
+	contentMap     map[string]arr.ContentFile // file_name -> Arr metadata when source=arr
+	retainArrLinks bool                       // detect-only single-entry recheck
 }
 
 // healCache memoizes per-infohash auto-heal results within one sweep so
@@ -345,12 +347,16 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 
 	broken := r.brokenFiles(c, results)
 	final := rollupStatus(results)
+	fingerprint := storage.EntryItemRepairFingerprint(c.item)
+	if c.retainArrLinks && !autoRepair && fingerprint != "" && h.Fingerprint == fingerprint {
+		retainArrLinks(h, broken)
+	}
 
 	h.Status = final
 	h.FileCount = len(names)
 	h.BrokenFiles = broken
 	h.BrokenCount = len(broken)
-	h.Fingerprint = storage.EntryItemRepairFingerprint(c.item)
+	h.Fingerprint = fingerprint
 	h.LastCheckedAt = time.Now()
 	h.NextCheckDueAt = h.LastCheckedAt.Add(r.recheckInterval())
 	complete := ctx.Err() == nil
@@ -637,6 +643,28 @@ func (r *Repair) brokenFiles(c *candidate, results []fileResult) []storage.Broke
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].FileName < out[j].FileName })
 	return out
+}
+
+// A detect-only recheck has no Arr enumeration. Carry over links only for
+// the same still-broken files. Replacement separately verifies live Arr
+// identity before touching a file.
+func retainArrLinks(previous *storage.EntryHealth, broken []storage.BrokenFile) {
+	linked := make(map[string]storage.BrokenFile)
+	for _, old := range previous.BrokenFiles {
+		if old.ArrName != "" && old.ArrFileID > 0 && old.InfoHash != "" && old.EntryName == previous.EntryName &&
+			(previous.OwnerInfoHash == "" || previous.OwnerInfoHash == old.InfoHash) {
+			linked[old.FileName] = old
+		}
+	}
+	for i, file := range broken {
+		old, ok := linked[file.FileName]
+		if !ok || old.InfoHash != file.InfoHash || old.Protocol != file.Protocol || old.FileID != file.FileID ||
+			old.Size != file.Size || !reflect.DeepEqual(old.ByteRange, file.ByteRange) {
+			continue
+		}
+		old.Reason = file.Reason
+		broken[i] = old
+	}
 }
 
 // rollupStatus collapses per-file results into a single EntryHealth status.
@@ -1018,11 +1046,11 @@ func isAlreadyClearedFileError(err error) bool {
 // entries without reprobing. When names is empty, every entry with
 // Status=broken in storage is fixed. Returns the new RepairRun record
 // immediately; the actual fix runs in the background.
-//
-// Use this from the UI when a previous sweep already identified broken
-// entries and the user wants to act on them without paying for another
-// probe pass.
 func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.RepairRun, error) {
+	return r.fixBroken(ctx, names, nil)
+}
+
+func (r *Repair) fixBroken(ctx context.Context, names []string, reviews map[string]string) (*storage.RepairRun, error) {
 	if ctx == nil {
 		ctx = r.parentCtx
 	}
@@ -1030,12 +1058,23 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 	// Skip entries with no Arr-known broken files — there's nothing the fix
 	// pass can delete and re-search for them.
 	healths, wantedCount := r.collectBrokenHealths(names, true)
-	pending, err := r.manager.storage.PendingRepairRecoveryIDs(names)
-	if err != nil {
-		return nil, fmt.Errorf("load pending repair recovery: %w", err)
-	}
-	if healths.Size() == 0 && len(pending) == 0 {
-		return nil, errors.New("no fixable broken entries")
+	if reviews != nil {
+		// Validate the exact snapshots passed to repairBroken below. A change
+		// to any entry rejects the entire selection before starting work.
+		for name, revision := range reviews {
+			h, ok := healths.Load(name)
+			if !ok || ReplacementRevision(h) != revision {
+				return nil, ErrReplacementChanged
+			}
+		}
+	} else {
+		pending, err := r.manager.storage.PendingRepairRecoveryIDs(names)
+		if err != nil {
+			return nil, fmt.Errorf("load pending repair recovery: %w", err)
+		}
+		if healths.Size() == 0 && len(pending) == 0 {
+			return nil, errors.New("no fixable broken entries")
+		}
 	}
 
 	r.mu.Lock()
@@ -1076,6 +1115,7 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 		return nil, fmt.Errorf("failed to persist repair run: %w", err)
 	}
 
+	ack := *run
 	r.runReserved(func() {
 		defer func() {
 			r.mu.Lock()
@@ -1086,13 +1126,16 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 			r.mu.Unlock()
 			cancel()
 		}()
-		if err := r.resumeRecoveries(runCtx, run, names, "all"); err != nil {
-			if runCtx.Err() != nil {
-				r.finalizeRun(run, storage.RepairRunCancelled, "", "context cancelled during recovery")
-			} else {
-				r.finalizeRun(run, storage.RepairRunFailed, "repair recovery storage unavailable", "")
+		// A name may also have pending jobs for files outside this review.
+		if reviews == nil {
+			if err := r.resumeRecoveries(runCtx, run, names, "all"); err != nil {
+				if runCtx.Err() != nil {
+					r.finalizeRun(run, storage.RepairRunCancelled, "", "context cancelled during recovery")
+				} else {
+					r.finalizeRun(run, storage.RepairRunFailed, "repair recovery storage unavailable", "")
+				}
+				return
 			}
-			return
 		}
 		r.repairBroken(runCtx, run, healths)
 		if runCtx.Err() != nil {
@@ -1107,7 +1150,7 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 			Int("repair_failed", run.Stats.RepairFailed).
 			Msg("FixBroken: completed")
 	})
-	return run, nil
+	return &ack, nil
 }
 
 // ClearBroken removes currently-broken files from the local mount state. It
@@ -1241,7 +1284,7 @@ func (r *Repair) RecheckEntry(ctx context.Context, entryName string, fix bool) (
 	if entryName == "" {
 		return nil, errors.New("entry name is empty")
 	}
-	c := &candidate{name: entryName}
+	c := &candidate{name: entryName, retainArrLinks: !fix}
 	if err := r.resolveHealthCandidate(c); err != nil || c.item == nil {
 		return nil, fmt.Errorf("entry %q not found", entryName)
 	}

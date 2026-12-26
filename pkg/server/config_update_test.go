@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/Trifocals3537/tessarr/internal/config"
+	"github.com/Trifocals3537/tessarr/internal/logger"
+	"github.com/Trifocals3537/tessarr/pkg/manager"
 )
 
 func representativeConfig() *config.Config {
@@ -202,6 +204,12 @@ func TestConfigPreviewAndLiveGuard(t *testing.T) {
 		{"mixed", `{"port":"8283","log_level":"debug"}`, 200, true},
 		{"preserve secret", `{"debrids":[{"name":"primary","provider":"realdebrid","api_key":"__TESSARR_REDACTED__"}]}`, 200, false},
 		{"incomplete", `{"debrids":[]}`, 400, false},
+		{"bad Arr host", `{"arrs":[{"name":"tv","host":"bad","token":"key"}]}`, 400, false},
+		{"valid schedules", `{"repair":{"enabled":true,"schedule":"0 4 * * *","stop_schedule":"09:00","recheck_interval":"2d"}}`, 200, false},
+		{"bad schedule", `{"repair":{"enabled":true,"schedule":"bogus"}}`, 400, false},
+		{"zero schedule", `{"repair":{"enabled":true,"schedule":"0s"}}`, 400, false},
+		{"bad stop", `{"repair":{"enabled":true,"schedule":"1h","stop_schedule":"25:00"}}`, 400, false},
+		{"bad interval", `{"repair":{"enabled":true,"schedule":"1h","recheck_interval":"-5m"}}`, 400, false},
 		{"bad patch", `[]`, 400, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -215,6 +223,12 @@ func TestConfigPreviewAndLiveGuard(t *testing.T) {
 				if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil || len(got) != 1 || got["restart_required"] != tc.restart {
 					t.Fatalf("preview: %s, err: %v", res.Body, err)
 				}
+			} else {
+				save := httptest.NewRecorder()
+				s.handleUpdateConfig(save, httptest.NewRequest(http.MethodPatch, "/api/config", strings.NewReader(tc.body)))
+				if save.Code != http.StatusBadRequest || config.Get() != active {
+					t.Fatalf("invalid preview was accepted on save: %d %s", save.Code, save.Body)
+				}
 			}
 		})
 	}
@@ -225,6 +239,46 @@ func TestConfigPreviewAndLiveGuard(t *testing.T) {
 	}
 	if after, err := os.ReadFile(path); err != nil || string(before) != string(after) {
 		t.Fatalf("configuration changed on disk, err: %v", err)
+	}
+}
+
+func TestLiveConfigPreservesRepairScheduleOnUnrelatedChange(t *testing.T) {
+	cfg := useServerTestConfig(t, "127.0.0.1", false, &config.Auth{})
+	cfg.DownloadFolder = t.TempDir()
+	cfg.Mount.Type = "none"
+	cfg.Usenet.Providers = []config.UsenetProvider{{Host: "news.example.test", Port: 563, Username: "test", Password: "example", MaxConnections: 2}}
+	if err := cfg.ValidateNormalized(); err != nil {
+		t.Fatal(err)
+	}
+	m := manager.New()
+	t.Cleanup(func() { m.Stop(); logger.Close() })
+	s := &Server{manager: m}
+	patch := func(body string) {
+		t.Helper()
+		res := httptest.NewRecorder()
+		s.handleUpdateConfig(res, httptest.NewRequest(http.MethodPatch, "/api/config?restart=deny", strings.NewReader(body)))
+		if res.Code != http.StatusOK {
+			t.Fatalf("live save: %d %s", res.Code, res.Body)
+		}
+	}
+	patch(`{"repair":{"enabled":true,"schedule":"12h","arrs":["tv"]}}`)
+	jobs := m.Scheduler().Jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected one Repair job, got %d", len(jobs))
+	}
+	patch(`{"log_level":"debug"}`)
+	if after := m.Scheduler().Jobs(); len(after) != 1 || after[0].ID() != jobs[0].ID() {
+		t.Fatal("log level edit restarted Repair")
+	}
+	rejected := httptest.NewRecorder()
+	s.handleUpdateRepairConfig(rejected, httptest.NewRequest(http.MethodPut, "/api/repair/config",
+		strings.NewReader(`{"enabled":true,"schedule":"12h","stop_schedule":"bogus"}`)))
+	if rejected.Code != http.StatusBadRequest || config.Get().Repair.StopSchedule != "" {
+		t.Fatal("invalid stop schedule accepted through the Repair endpoint")
+	}
+	patch(`{"repair":{"enabled":false}}`)
+	if len(m.Scheduler().Jobs()) != 0 {
+		t.Fatal("disabling Repair did not remove its schedule")
 	}
 }
 

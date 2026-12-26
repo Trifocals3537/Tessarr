@@ -14,7 +14,7 @@ curl -H "Authorization: Bearer YOUR_API_TOKEN" \
   http://localhost:8282/api/torrents
 ```
 
-Get API token from **Settings** → **Auth** after login.
+Get the API token from **Settings** → **Access** after login.
 
 ## Endpoints
 
@@ -64,6 +64,10 @@ Validate a proposed merge patch against the current configuration and return
 `{"restart_required":true}` or `{"restart_required":false}`. This endpoint uses the
 same validation and secret placeholders as a save. It leaves the configuration
 and running service unchanged.
+
+When Repair is enabled, preview and save validate the start schedule, optional
+stop schedule and recheck interval. Unrelated live edits leave active Repair
+work running.
 
 ### PATCH /api/config
 
@@ -255,7 +259,8 @@ Clear run history.
 
 ### GET /api/repair/health
 
-List entry health. Optional `?status=broken` filter.
+List entry health. Optional `?status=broken` filter. Broken entries eligible for
+replacement include a `replacement_revision`. Keep it with the files you review.
 
 ```bash
 curl -H "Authorization: Bearer TOKEN" \
@@ -268,13 +273,29 @@ Per-entry health, including the broken-file list.
 
 ### POST /api/repair/health/{name}/check
 
-Force-recheck a single entry.
+Recheck a single entry without requesting replacements. The response
+acknowledges the request. Fetch the updated health after the check completes
+to review the current files and revision.
 
 ```bash
 curl -X POST \
   -H "Authorization: Bearer TOKEN" \
   'http://localhost:8282/api/repair/health/My.Show.S01/check'
 ```
+
+### POST /api/repair/fix/reviewed
+
+Request deletion and a new search through Arr for the linked broken files
+you reviewed. Send a nonempty map of exact entry names to their
+`replacement_revision` values.
+
+```json
+{"reviews":{"My.Show.S01":"<replacement_revision>"}}
+```
+
+If any reviewed entry changed or disappeared, the server rejects the entire
+request with HTTP 409. Fetch and review the files again. A successful response
+returns the new run. Check run history for the outcome.
 
 ### POST /api/repair/recheck/media
 

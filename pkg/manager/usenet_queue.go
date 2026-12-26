@@ -13,7 +13,7 @@ var ErrNZBDeleteConflict = errors.New("NZB ownership or queue state does not mat
 // season packs, so avoid retaining every file list while checking the IDs.
 type nzbRemoval struct {
 	id, category, incarnation string
-	failedOnly                bool
+	failedOnly, syncOnly      bool
 }
 
 // DeleteNZBs validates the entire selection before cancelling any work. A
@@ -24,16 +24,14 @@ func (q *Queue) DeleteNZBs(ids []string, category string, deleteFiles bool) erro
 	}
 	var selected []nzbRemoval
 	for _, id := range ids {
-		entry, err := q.lookupNZB(id, category)
+		job, err := q.lookupNZB(id, category, false)
 		if storage.IsQueuedEntryNotFound(err) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		selected = append(selected, nzbRemoval{
-			id: entry.InfoHash, category: entry.Category, incarnation: entry.QueueIncarnation,
-		})
+		selected = append(selected, job)
 	}
 	for _, job := range selected {
 		if err := q.deleteNZB(job, deleteFiles); err != nil {
@@ -56,37 +54,33 @@ func (q *Queue) DeleteFailedNZBs(category string, deleteFiles bool) error {
 	})
 }
 
-func (q *Queue) lookupNZB(id, category string) (*storage.Entry, error) {
-	entry, err := q.storage.GetQueued(id)
-	if errors.Is(err, storage.ErrQueuedEntryDeleting) {
-		// A retry may only resume cleanup of the original NZB.
-		intent, loadErr := q.storage.CleanupIntent(id)
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		if intent == nil {
-			return nil, storage.ErrQueuedEntryNotFound
-		}
-		entry = intent.Entry
-	} else if err != nil {
-		return nil, err
+func (q *Queue) lookupNZB(id, category string, failedOnly bool) (nzbRemoval, error) {
+	entry, syncOnly, err := q.storage.QueueDeletionTarget(id)
+	if err != nil {
+		return nzbRemoval{}, err
 	}
-	if entry == nil || !entry.IsNZB() || (category != "" && entry.Category != category) {
-		return nil, ErrNZBDeleteConflict
+	if syncOnly {
+		return nzbRemoval{id: normalizeQueueEntryKey(id), syncOnly: true}, nil
 	}
-	return entry, nil
+	if entry == nil || !entry.IsNZB() || (category != "" && entry.Category != category) ||
+		(failedOnly && entry.State != storage.EntryStateError) {
+		return nzbRemoval{}, ErrNZBDeleteConflict
+	}
+	return nzbRemoval{
+		id: entry.InfoHash, category: entry.Category, incarnation: entry.QueueIncarnation, failedOnly: failedOnly,
+	}, nil
 }
 
 func (q *Queue) deleteNZB(job nzbRemoval, deleteFiles bool) error {
 	id := job.id
 	// Recheck the exact incarnation under the gate before cancelling workers.
 	lease, err := q.lifecycle.beginDeleteChecked(id, func() error {
-		entry, err := q.lookupNZB(id, job.category)
+		current, err := q.lookupNZB(id, job.category, job.failedOnly)
 		if err != nil {
 			return err
 		}
-		if entry.QueueIncarnation != job.incarnation || entry.Category != job.category ||
-			(job.failedOnly && entry.State != storage.EntryStateError) {
+		// A sync-only retry must never adopt a replacement with the same ID.
+		if current != job {
 			return ErrNZBDeleteConflict
 		}
 		return nil

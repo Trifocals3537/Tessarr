@@ -111,7 +111,7 @@ func TestDeleteNZBKeepingFilesReleasesEmptyClaims(t *testing.T) {
 	}
 }
 
-func TestFailedNZBScanCannotRemoveReplacement(t *testing.T) {
+func TestNZBRemovalCannotAdoptReplacement(t *testing.T) {
 	m, entry, _ := newNZBCompletionTestManager(t, config.DownloadActionDownload)
 	entry.State = storage.EntryStateError
 	if err := m.queue.Update(entry); err != nil {
@@ -128,8 +128,11 @@ func TestFailedNZBScanCannotRemoveReplacement(t *testing.T) {
 	if err := m.queue.Add(replacement); err != nil {
 		t.Fatal(err)
 	}
-	for _, failedOnly := range []bool{false, true} {
-		job := nzbRemoval{id: stale.InfoHash, category: stale.Category, incarnation: stale.QueueIncarnation, failedOnly: failedOnly}
+	for _, job := range []nzbRemoval{
+		{id: stale.InfoHash, category: stale.Category, incarnation: stale.QueueIncarnation},
+		{id: stale.InfoHash, category: stale.Category, incarnation: stale.QueueIncarnation, failedOnly: true},
+		{id: stale.InfoHash, syncOnly: true},
+	} {
 		if err := m.queue.deleteNZB(job, true); !errors.Is(err, ErrNZBDeleteConflict) {
 			t.Fatalf("stale selection accepted a replacement: %v", err)
 		}

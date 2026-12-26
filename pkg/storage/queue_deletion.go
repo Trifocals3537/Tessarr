@@ -292,6 +292,37 @@ func (s *Storage) persistQueueDeletionTombstone(
 	return nil
 }
 
+// QueueDeletionTarget inspects the original row or deletion snapshot under
+// one lock without reopening the key. After a failed intent write the row can
+// still exist even though GetQueued hides it. After a failed final sync both
+// records can be gone. In that case syncOnly tells the caller to retry
+// preparation under the deletion lease before treating the ID as missing.
+func (s *Storage) QueueDeletionTarget(infohash string) (entry *Entry, syncOnly bool, err error) {
+	ref, err := s.acquireMainEntryState(infohash)
+	if err != nil {
+		return nil, false, err
+	}
+	defer ref.release()
+	ref.state.mu.Lock()
+	defer ref.state.mu.Unlock()
+
+	if ref.state.queueDeleting {
+		tombstone, found, err := s.loadQueueDeletionTombstone(ref.key)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			entry, err := decodeQueuedEntry(ref.key, tombstone.Snapshot)
+			return entry, false, err
+		}
+	}
+	entry, err = s.getQueuedRaw(ref.key)
+	if ref.state.queueDeleting && IsQueuedEntryNotFound(err) {
+		return nil, true, nil
+	}
+	return entry, false, err
+}
+
 // PrepareQueuedDeletion durably captures the exact final queue row before any
 // provider or filesystem cleanup starts. Repeated calls resume the same
 // incarnation and may add placement snapshots to an already pending intent.

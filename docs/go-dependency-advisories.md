@@ -1,10 +1,23 @@
 # Go dependency advisory follow-up
 
+## December HTTP and multipart fixes
+
+The minimum Go version is now [1.26.12](https://go.dev/doc/devel/release#go1.26.12).
+This patch addresses the five findings reported by the native CI scan.
+
+| Component | Previous | Selected | Advisories |
+| --- | --- | --- | --- |
+| Go HTTP and multipart handling | `1.26.11` | `1.26.12` | [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049) |
+| Go HTTP handling and `golang.org/x/net` | `1.26.11` and `v0.62.0` | `1.26.12` and `v0.64.0` | [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052) |
+
+The [module requirements for `x/net` v0.64.0](https://proxy.golang.org/golang.org/x/net/@v/v0.64.0.mod)
+also raise `golang.org/x/crypto` from `v0.59.0` to `v0.60.0`.
+
 ## November 14 security follow-up
 
 [Issue #28](https://github.com/Trifocals3537/tessarr/issues/28) records four
 reachable findings that stopped CI before its race and native-build steps. The
-minimum Go version is now **1.26.11**, retaining the 1.26 series. The dependency
+minimum Go version increased to **1.26.11**, retaining the 1.26 series. The dependency
 updates also remove two imported-package findings and the unused legacy
 OpenPGP module finding reported by the current database.
 

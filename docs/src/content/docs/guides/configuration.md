@@ -82,8 +82,12 @@ settings with empty password fields; stored Usenet passwords remain private.
 GET actions without Origin, Referer or Fetch Metadata require valid configured
 Arr or Tessarr credentials, even when authentication is disabled. A qBittorrent
 SID cookie alone cannot authorize these requests. Native clients can continue
-using session cookies for read requests and POST actions; SABnzbd clients can
-provide their existing `ma_username` and `ma_password` credentials for GET actions.
+using session cookies for read requests and POST actions.
+
+For new SABnzbd connections to trusted clients, enable authentication and use
+Tessarr's [current API token](../usenet/sabnzbd/) as `apikey`. This key also
+grants management access. Existing clients can continue to provide
+`ma_username` and `ma_password`, including for GET actions.
 
 Native installations use the loopback-only bind default so the first-run setup
 wizard is not exposed to the network. The official container image explicitly

@@ -15,12 +15,14 @@ import (
 func TestHeaderlessGETDeleteRequiresExplicitCredentials(t *testing.T) {
 	sab, router := newSABRouteTestServer(t)
 	config.Get().UseAuth = false
+	config.Get().Auth = &config.Auth{Username: "operator", Password: "hash", APIToken: sabTestKey}
 	for _, tt := range []struct {
-		name, id, password string
-		want               int
+		name, id, password, key string
+		want                    int
 	}{
 		{name: "no credentials", id: "missing", want: http.StatusUnauthorized},
 		{name: "invalid credentials", id: "invalid", password: "wrong", want: http.StatusUnauthorized},
+		{name: "inactive token", id: "disabled", key: sabTestKey, want: http.StatusUnauthorized},
 		{name: "configured native client", id: "native", password: "arr-token", want: http.StatusOK},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -33,6 +35,9 @@ func TestHeaderlessGETDeleteRequiresExplicitCredentials(t *testing.T) {
 				t.Fatal(err)
 			}
 			values := url.Values{"mode": {ModeQueue}, "name": {"delete"}, "value": {entry.InfoHash}, "cat": {"tv"}}
+			if tt.key != "" {
+				values.Set("apikey", tt.key)
+			}
 			if tt.password != "" {
 				values.Set("ma_username", "https://sonarr.example.test")
 				values.Set("ma_password", tt.password)

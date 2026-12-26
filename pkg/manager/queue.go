@@ -140,11 +140,20 @@ func (q *Queue) GetTorrent(infohash string) (*storage.Entry, error) {
 	})
 }
 
-func (q *Queue) deleteEntryFiles(entry *storage.Entry) error {
+// cleanupEntryFiles also runs on restart. Keep-files retires private NZB
+// staging and empty claims while retaining the downloaded files.
+func (q *Queue) cleanupEntryFiles(entry *storage.Entry, preserveFiles bool) error {
 	if entry.IsNZB() {
 		downloadRoot := config.Get().DownloadFolder
 		metadataRoot := filepath.Join(config.GetMainPath(), "usenet", "nzbs")
-		return q.deleteNZBEntryFiles(downloadRoot, metadataRoot, entry)
+		mode := removeUsenetMedia
+		if preserveFiles {
+			mode = keepUsenetMedia
+		}
+		return q.cleanupNZBEntryFiles(downloadRoot, metadataRoot, entry, mode)
+	}
+	if preserveFiles {
+		return nil
 	}
 
 	downloadedPath := entry.DownloadPath()
@@ -158,7 +167,7 @@ func (q *Queue) deleteEntryFiles(entry *storage.Entry) error {
 	return nil
 }
 
-func (q *Queue) deleteNZBEntryFiles(downloadRoot, metadataRoot string, entry *storage.Entry) error {
+func (q *Queue) cleanupNZBEntryFiles(downloadRoot, metadataRoot string, entry *storage.Entry, mode usenetCleanupMode) error {
 	if _, err := safeUsenetEntryDownloadPath(downloadRoot, entry); err != nil {
 		return fmt.Errorf("refusing unsafe NZB cleanup: %w", err)
 	}
@@ -170,7 +179,7 @@ func (q *Queue) deleteNZBEntryFiles(downloadRoot, metadataRoot string, entry *st
 		return fmt.Errorf("refusing unsafe staged NZB cleanup: %w", err)
 	}
 
-	if err := removeOwnedUsenetEntryDirectory(downloadRoot, entry); err != nil {
+	if err := cleanupUsenetEntryDirectory(downloadRoot, entry, mode); err != nil {
 		return fmt.Errorf("delete NZB download path: %w", err)
 	}
 	if err := usenet.RemoveStagedNZBAt(metadataRoot, entry.InfoHash, entry.Magnet); err != nil {
@@ -232,6 +241,17 @@ func (q *Queue) deleteWithPreparation(infohash string, cleanup func(*storage.Ent
 	if err != nil {
 		return false, err
 	}
+	return q.deleteUnderLease(deletion, infohash, cleanup, deleteFiles, prepare, beforeFiles...)
+}
+
+func (q *Queue) deleteUnderLease(
+	deletion *entryDeleteLease,
+	infohash string,
+	cleanup func(*storage.Entry) error,
+	deleteFiles bool,
+	prepare func() (*storage.QueueDeletionIntent, error),
+	beforeFiles ...func() error,
+) (deleted bool, err error) {
 	deleteSucceeded := false
 	defer func() {
 		deletion.Finish(deleteSucceeded)
@@ -320,10 +340,7 @@ func (q *Queue) deleteWithPreparation(infohash string, cleanup func(*storage.Ent
 		intent.InfoHash,
 		intent.QueueIncarnation,
 		func() error {
-			if deleteFiles && !intent.PreserveFiles {
-				return q.deleteEntryFiles(intent.Entry)
-			}
-			return nil
+			return q.cleanupEntryFiles(intent.Entry, !deleteFiles || intent.PreserveFiles)
 		},
 	); err != nil {
 		return false, err
@@ -365,6 +382,12 @@ func (q *Queue) DeleteStalled() error {
 }
 
 func (q *Queue) deleteWhere(predicate func(*storage.Entry) bool, cleanup func(*storage.Entry) error) error {
+	return q.deleteMatching(predicate, func(entry *storage.Entry) error {
+		return q.Delete(entry.InfoHash, cleanup)
+	})
+}
+
+func (q *Queue) deleteMatching(predicate func(*storage.Entry) bool, remove func(*storage.Entry) error) error {
 	entries, err := q.storage.FilterQueued(predicate)
 	if err != nil {
 		return fmt.Errorf("scan queued entries for deletion: %w", err)
@@ -372,7 +395,7 @@ func (q *Queue) deleteWhere(predicate func(*storage.Entry) bool, cleanup func(*s
 
 	var errs []error
 	for _, entry := range entries {
-		if err := q.Delete(entry.InfoHash, cleanup); err != nil {
+		if err := remove(entry); err != nil {
 			errs = append(errs, fmt.Errorf("delete queued entry %s: %w", entry.InfoHash, err))
 		}
 	}

@@ -187,13 +187,10 @@ func (m *Manager) runCleanupAttempt(snapshot *storage.QueueDeletionIntent, resta
 			return err
 		}
 		err = m.storage.CompleteCleanup(i, func() error {
-			if i.PreserveFiles {
-				return nil
-			}
-			if i.Work.Mode == "reconcile" {
+			if !i.PreserveFiles && i.Work.Mode == "reconcile" {
 				return m.reconcileCleanupFiles(i.Entry)
 			}
-			err := m.queue.deleteEntryFiles(i.Entry)
+			err := m.queue.cleanupEntryFiles(i.Entry, i.PreserveFiles)
 			if err == nil {
 				m.cleanupPhase("local_done")
 			}

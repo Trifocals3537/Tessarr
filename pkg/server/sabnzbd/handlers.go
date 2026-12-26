@@ -79,69 +79,67 @@ func (s *SABnzbd) handleQueue(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleDelete handles delete operations
+// Validate all query and form values before changing any queue entries.
 func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
-	nzoIDs := r.FormValue("value")
-	cat := getCategory(r.Context())
-	if nzoIDs == "" {
-		s.writeError(w, "No NZB IDs provided", http.StatusBadRequest)
+	category := getCategory(r.Context())
+	for _, field := range []string{"category", "cat"} {
+		for _, raw := range r.Form[field] {
+			if category == "" || strings.TrimSpace(raw) != category {
+				s.writeError(w, "Supply one unambiguous NZB category", http.StatusBadRequest)
+				return
+			}
+		}
+	}
+	flags := r.Form["del_files"]
+	if len(flags) > 1 || (len(flags) == 1 && flags[0] != "0" && flags[0] != "1") {
+		s.writeError(w, "Supply del_files once as 0 or 1", http.StatusBadRequest)
+		return
+	}
+	// SABnzbd keeps the payload unless the client explicitly requests removal.
+	deleteFiles := len(flags) == 1 && flags[0] == "1"
+	if len(r.Form["value"]) != 1 {
+		s.writeError(w, "Supply one value containing the NZB IDs", http.StatusBadRequest)
+		return
+	}
+	// The shared form parser allows large NZB uploads. Bound the much
+	// smaller ID list before allocating per-job entries or querying storage.
+	if int64(len(r.FormValue("value"))) > utils.MaxControlRequestBytes {
+		s.writeError(w, "NZB ID list too large. Split it into smaller batches.", http.StatusRequestEntityTooLarge)
+		return
+	}
+	value := strings.TrimSpace(r.FormValue("value"))
+	failed := value == "failed"
+	if category == "" && (failed || strings.Contains(value, ",")) {
+		s.writeError(w, "Supply a category for batch NZB removal", http.StatusBadRequest)
 		return
 	}
 
-	var successCount int
-	var errors []string
-
-	if nzoIDs == "failed" {
-		// Delete all failed entries
-		if err := s.manager.Queue().DeleteWhere(cat, config.ProtocolNZB, storage.EntryStateError, nil, nil); err != nil {
-			s.logger.Error().
-				Err(err).
-				Msg("Failed to delete all failed NZBs")
-			s.writeError(w, fmt.Sprintf("Failed to delete failed NZBs: %v", err), http.StatusInternalServerError)
-			return
+	var err error
+	if failed {
+		err = s.manager.Queue().DeleteFailedNZBs(category, deleteFiles)
+	} else {
+		var ids []string
+		for raw := range strings.SplitSeq(value, ",") {
+			id := strings.TrimSpace(raw)
+			if id == "" || strings.EqualFold(id, "failed") || strings.EqualFold(id, "all") || strings.EqualFold(id, "completed") {
+				s.writeError(w, "Supply individual NZB IDs or the single value failed", http.StatusBadRequest)
+				return
+			}
+			ids = append(ids, id)
 		}
-		response := StatusResponse{
-			Status: true,
-		}
-		utils.JSONResponse(w, response, http.StatusOK)
+		err = s.manager.Queue().DeleteNZBs(ids, category, deleteFiles)
+	}
+	if errors.Is(err, manager.ErrNZBDeleteConflict) || errors.Is(err, manager.ErrQueueEntryDeleting) {
+		// Failed-job cleanup can join several errors, including filesystem paths.
+		s.writeError(w, manager.ErrNZBDeleteConflict.Error(), http.StatusConflict)
 		return
 	}
-
-	for nzoID := range strings.SplitSeq(nzoIDs, ",") {
-		nzoID = strings.TrimSpace(nzoID)
-		if nzoID == "" {
-			continue // Skip empty IDs
-		}
-
-		// Use atomic delete operation
-		if err := s.manager.Queue().Delete(nzoID, nil); err != nil {
-			errors = append(errors, fmt.Sprintf("Failed to delete %s: %v", nzoID, err))
-		} else {
-			successCount++
-		}
+	if err != nil {
+		s.logger.Error().Err(err).Msg("NZB removal failed")
+		s.writeError(w, "NZB removal failed. Check the Tessarr logs before retrying.", http.StatusInternalServerError)
+		return
 	}
-
-	// Return response with success/error information
-	if len(errors) > 0 {
-		if successCount == 0 {
-			// All deletions failed
-			s.writeError(w, fmt.Sprintf("All deletions failed: %s", strings.Join(errors, "; ")), http.StatusInternalServerError)
-			return
-		}
-
-		// Partial success
-		s.logger.Warn().
-			Int("success_count", successCount).
-			Int("error_count", len(errors)).
-			Strs("errors", errors).
-			Msg("Partial success in queue deletion")
-	}
-
-	response := StatusResponse{
-		Status: true,
-		Error:  strings.Join(errors, "; "),
-	}
-	utils.JSONResponse(w, response, http.StatusOK)
+	utils.JSONResponse(w, StatusResponse{Status: true}, http.StatusOK)
 }
 
 // handleQueue returns the current download queue

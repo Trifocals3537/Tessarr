@@ -6,6 +6,21 @@ import (
 	"testing"
 )
 
+// The external queue tests drive real manager retries. Keep fault injection
+// confined to the test binary.
+func (s *Storage) SetQueueIntentSyncForTest(sync func() error) {
+	s.queueIntentSyncForTest = sync
+}
+
+func (s *Storage) DropQueueIntentForTest(id string) error {
+	// Reproduce a failed initial write: the key is closed, the row survives,
+	// and the intent is absent from the index.
+	if _, err := s.PrepareQueuedDeletionPreservingFiles(id); err != nil {
+		return err
+	}
+	return s.queueTombstones.Delete(id)
+}
+
 func prepareSyncRetryDeletion(t *testing.T, s *Storage) *QueueDeletionIntent {
 	t.Helper()
 	e := &Entry{InfoHash: "sync-retry", Name: "release"}

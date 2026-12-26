@@ -112,7 +112,7 @@ func (m *Manager) reconcileCleanupFiles(entry *storage.Entry) error {
 	if !exists {
 		return fmt.Errorf("configured staging root disappeared")
 	}
-	err = quarantineAndRemoveUsenetEntryLocked(ownership.root, ownership.absolute, &adjusted, true)
+	err = quarantineAndRemoveUsenetEntryLocked(ownership.root, ownership.absolute, &adjusted, rollbackUsenetClaim)
 	err = errors.Join(err, ownership.close())
 	if err != nil {
 		return err

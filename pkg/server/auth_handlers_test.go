@@ -265,6 +265,13 @@ func TestWebhookUsesAPIAuthentication(t *testing.T) {
 		t.Fatal("unauthenticated webhook reached handler")
 	}
 
+	request = httptest.NewRequest(http.MethodPost, "/webhooks/tautulli?apikey=webhook-token", nil)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized || called {
+		t.Fatal("SABnzbd query authentication reached a control-plane endpoint")
+	}
+
 	request = httptest.NewRequest(
 		http.MethodPost,
 		"/webhooks/tautulli",
@@ -283,6 +290,53 @@ func TestWebhookUsesAPIAuthentication(t *testing.T) {
 	if !called {
 		t.Fatal("authenticated webhook did not reach handler")
 	}
+}
+
+func TestRefreshAPITokenOnlyReturnsAnActiveKey(t *testing.T) {
+	cfg := useServerTestConfig(t, "127.0.0.1", true, &config.Auth{
+		Username: "operator", Password: "hash", APIToken: "initial",
+	})
+	s := &Server{}
+	refresh := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.handleRefreshAPIToken(w, httptest.NewRequest(http.MethodPost, "/api/refresh-token", nil))
+		return w
+	}
+	w := refresh()
+	var result struct{ Token string }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+		result.Token == "" || !config.Get().VerifyAPIToken(result.Token) || config.Get().VerifyAPIToken("initial") {
+		t.Fatalf("successful rotation must replace the active key (HTTP %d)", w.Code)
+	}
+	assertBlocked := func() {
+		t.Helper()
+		before, err := os.ReadFile(cfg.AuthFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := refresh()
+		if w.Code != http.StatusConflict || w.Header().Get("Retry-After") == "" || strings.Contains(w.Body.String(), `"token"`) {
+			t.Fatalf("pending restart must reject rotation without returning a token (HTTP %d)", w.Code)
+		}
+		after, err := os.ReadFile(cfg.AuthFile())
+		if err != nil || string(before) != string(after) || !config.Get().VerifyAPIToken(result.Token) {
+			t.Fatal("rejected rotation changed the saved or active credentials")
+		}
+	}
+	s.restartPending = true
+	assertBlocked()
+
+	// Another writer can stage a cold change outside the server mutex.
+	s.restartPending = false
+	folder := t.TempDir()
+	pending, err := config.Update(func(next *config.Config) error {
+		next.DownloadFolder = folder
+		return nil
+	})
+	if err != nil || !pending.RestartRequired {
+		t.Fatalf("could not stage a restart: %v", err)
+	}
+	assertBlocked()
 }
 
 func useServerTestConfig(

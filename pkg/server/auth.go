@@ -2,7 +2,6 @@ package server
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -76,18 +75,7 @@ func (s *Server) isValidAPIToken(r *http.Request) bool {
 		return false
 	}
 
-	if token == "" {
-		return false
-	}
-
-	// GetReader auth config and check if token exists
-	auth := config.Get().GetAuth()
-	if auth == nil || auth.APIToken == "" {
-		return false
-	}
-
-	// Check if the provided token matches the configured token
-	return subtle.ConstantTimeCompare([]byte(token), []byte(auth.APIToken)) == 1
+	return config.Get().VerifyAPIToken(token)
 }
 
 // generateAPIToken creates a new random API token

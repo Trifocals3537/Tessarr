@@ -41,7 +41,30 @@ Arrs send NZB files to Tessarr's `/sabnzbd/api` endpoint. Tessarr:
 
 Click **Test** → **Save**
 
+### HolyArrs and other API key clients
+
+1. Enable Tessarr authentication and configure a Usenet provider. Copy **Settings → Access → Current Token** in Tessarr.
+2. In HolyArrs, add a **SABnzbd** downloader. Use Tessarr's address with the `/sabnzbd` suffix, for example `http://tessarr:8282/sabnzbd` on a private container network. Include any configured Tessarr URL base before that suffix. HolyArrs appends `/api`.
+3. Paste the token into **API Key**. Leave username and password blank if shown.
+4. Choose a category already listed by Tessarr, such as `remote-tv`. Test the connection, then verify one NZB through import and playback before enabling automatic cleanup.
+
+Existing Sonarr and Radarr connections can keep their saved credentials.
+When using only a key, Tessarr applies the settings of the Arr matching the
+category. A category without a matching Arr uses the usual manual download settings.
+
+:::caution[Protect the token]
+This is the same token that grants access to Tessarr's management API.
+Categories organize jobs and provide no credential isolation. Only give the token
+to a trusted client. SABnzbd clients can send it in the URL. Use a private
+connection or HTTPS and redact query strings from proxy and access logs.
+After rotating the token, update every client that uses it.
+:::
+
 ## API Endpoints
+
+With authentication enabled, the SABnzbd endpoint accepts a single `apikey`
+in the query string or POST form, including multipart uploads. Other Tessarr
+API endpoints still require their normal authentication.
 
 Tessarr implements these Sabnzbd API endpoints:
 
@@ -51,7 +74,15 @@ Tessarr implements these Sabnzbd API endpoints:
 | `/sabnzbd/api?mode=queue` | Get queue status |
 | `/sabnzbd/api?mode=history` | Get download history |
 | `/sabnzbd/api?mode=config` | Get configuration |
-| `/sabnzbd/api?mode=delete` | Remove from queue |
+| `/sabnzbd/api?mode=queue&name=delete` | Remove a queue entry by ID |
+| `/sabnzbd/api?mode=history&name=delete` | Remove a history entry by ID |
+
+For removal, pass the NZB ID in `value`. Set `del_files=0` to keep the download
+files. Setting `del_files=1` or omitting the flag requests cleanup of the owned
+download directory. With symlink imports, verify that the permanent library
+link resolves independently of this directory before allowing file cleanup.
+API key clients must supply a category when removing all failed jobs with
+`value=failed`. A single job ID can be removed without a category.
 
 ## Pause and Priority Limitations
 

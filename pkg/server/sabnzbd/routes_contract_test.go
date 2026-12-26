@@ -29,6 +29,9 @@ func newSABRouteTestServer(t *testing.T) (*SABnzbd, http.Handler) {
 		t.Fatal(err)
 	}
 
+	// DownloadFolder is a restart setting. Load the persisted fixture before
+	// the manager starts so live credential updates can take effect.
+	config.Reset()
 	mgr := manager.New()
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {

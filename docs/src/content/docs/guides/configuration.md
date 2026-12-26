@@ -84,6 +84,8 @@ Arr or Tessarr credentials, even when authentication is disabled. A qBittorrent
 SID cookie alone cannot authorize these requests. Native clients can continue
 using session cookies for read requests and POST actions; SABnzbd clients can
 provide their existing `ma_username` and `ma_password` credentials for GET actions.
+With authentication enabled, SABnzbd clients can also use Tessarr's
+[current API token](../usenet/sabnzbd/#holyarrs-and-other-api-key-clients) as `apikey`.
 
 Native installations use the loopback-only bind default so the first-run setup
 wizard is not exposed to the network. The official container image explicitly

@@ -88,12 +88,27 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Keep the legacy default when omitted. An explicit keep-files request
+	// must survive both the queue and history calls, including after restart.
+	deleteFiles := true
+	if values := r.Form["del_files"]; len(values) > 0 {
+		flag, err := strconv.ParseBool(strings.TrimSpace(values[0]))
+		if err != nil || len(values) != 1 {
+			s.writeError(w, "Supply del_files once as 0 or 1", http.StatusBadRequest)
+			return
+		}
+		deleteFiles = flag
+	}
+
 	var successCount int
-	var errors []string
+	var failures []string
 
 	if nzoIDs == "failed" {
-		// Delete all failed entries
-		if err := s.manager.Queue().DeleteWhere(cat, config.ProtocolNZB, storage.EntryStateError, nil, nil); err != nil {
+		if cat == "" && r.Context().Value(keyAuthenticated) == true {
+			s.writeError(w, "Supply a category to remove failed NZBs with an API key", http.StatusBadRequest)
+			return
+		}
+		if err := s.manager.Queue().DeleteFailedNZBs(cat, deleteFiles); err != nil {
 			s.logger.Error().
 				Err(err).
 				Msg("Failed to delete all failed NZBs")
@@ -113,33 +128,36 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
 			continue // Skip empty IDs
 		}
 
-		// Use atomic delete operation
-		if err := s.manager.Queue().Delete(nzoID, nil); err != nil {
-			errors = append(errors, fmt.Sprintf("Failed to delete %s: %v", nzoID, err))
+		if err := s.manager.Queue().DeleteNZB(nzoID, cat, deleteFiles); err != nil {
+			if errors.Is(err, manager.ErrNZBDeleteConflict) && !strings.Contains(nzoIDs, ",") {
+				s.writeError(w, err.Error(), http.StatusConflict)
+				return
+			}
+			failures = append(failures, fmt.Sprintf("Failed to delete %s: %v", nzoID, err))
 		} else {
 			successCount++
 		}
 	}
 
 	// Return response with success/error information
-	if len(errors) > 0 {
+	if len(failures) > 0 {
 		if successCount == 0 {
 			// All deletions failed
-			s.writeError(w, fmt.Sprintf("All deletions failed: %s", strings.Join(errors, "; ")), http.StatusInternalServerError)
+			s.writeError(w, fmt.Sprintf("All deletions failed: %s", strings.Join(failures, "; ")), http.StatusInternalServerError)
 			return
 		}
 
 		// Partial success
 		s.logger.Warn().
 			Int("success_count", successCount).
-			Int("error_count", len(errors)).
-			Strs("errors", errors).
+			Int("error_count", len(failures)).
+			Strs("errors", failures).
 			Msg("Partial success in queue deletion")
 	}
 
 	response := StatusResponse{
 		Status: true,
-		Error:  strings.Join(errors, "; "),
+		Error:  strings.Join(failures, "; "),
 	}
 	utils.JSONResponse(w, response, http.StatusOK)
 }

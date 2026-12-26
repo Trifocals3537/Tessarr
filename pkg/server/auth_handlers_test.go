@@ -265,6 +265,13 @@ func TestWebhookUsesAPIAuthentication(t *testing.T) {
 		t.Fatal("unauthenticated webhook reached handler")
 	}
 
+	request = httptest.NewRequest(http.MethodPost, "/webhooks/tautulli?apikey=webhook-token", nil)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized || called {
+		t.Fatal("SABnzbd query authentication reached a control-plane endpoint")
+	}
+
 	request = httptest.NewRequest(
 		http.MethodPost,
 		"/webhooks/tautulli",

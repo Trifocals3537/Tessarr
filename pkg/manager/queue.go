@@ -232,6 +232,17 @@ func (q *Queue) deleteWithPreparation(infohash string, cleanup func(*storage.Ent
 	if err != nil {
 		return false, err
 	}
+	return q.deleteUnderLease(deletion, infohash, cleanup, deleteFiles, prepare, beforeFiles...)
+}
+
+func (q *Queue) deleteUnderLease(
+	deletion *entryDeleteLease,
+	infohash string,
+	cleanup func(*storage.Entry) error,
+	deleteFiles bool,
+	prepare func() (*storage.QueueDeletionIntent, error),
+	beforeFiles ...func() error,
+) (deleted bool, err error) {
 	deleteSucceeded := false
 	defer func() {
 		deletion.Finish(deleteSucceeded)
@@ -365,6 +376,12 @@ func (q *Queue) DeleteStalled() error {
 }
 
 func (q *Queue) deleteWhere(predicate func(*storage.Entry) bool, cleanup func(*storage.Entry) error) error {
+	return q.deleteMatching(predicate, func(entry *storage.Entry) error {
+		return q.Delete(entry.InfoHash, cleanup)
+	})
+}
+
+func (q *Queue) deleteMatching(predicate func(*storage.Entry) bool, remove func(*storage.Entry) error) error {
 	entries, err := q.storage.FilterQueued(predicate)
 	if err != nil {
 		return fmt.Errorf("scan queued entries for deletion: %w", err)
@@ -372,7 +389,7 @@ func (q *Queue) deleteWhere(predicate func(*storage.Entry) bool, cleanup func(*s
 
 	var errs []error
 	for _, entry := range entries {
-		if err := q.Delete(entry.InfoHash, cleanup); err != nil {
+		if err := remove(entry); err != nil {
 			errs = append(errs, fmt.Errorf("delete queued entry %s: %w", entry.InfoHash, err))
 		}
 	}

@@ -33,13 +33,13 @@ func TestPartialCacheWritePersistsPublishedRangesAndRetriesExactly(t *testing.T)
 	defer cancel()
 	dls := &Downloaders{ctx: ctx, cancel: cancel, item: item}
 	opens := 0
-	dls.openStream = func(context.Context, int64) (manager.StreamReader, error) {
+	dls.openStream = func(context.Context, int64, int64) (manager.StreamReader, error) {
 		opens++
 		return newDFSTestStream(want, 0), nil
 	}
 	dl := schedulerTestDownloader(dls, 0, 4, false)
 	defer dl.close()
-	if n, err := dl.streamChunk(0, 4); n != 0 || !errors.Is(err, ErrCacheDiskLimit) {
+	if n, err := dl.streamChunk(0, 4, false); n != 0 || !errors.Is(err, ErrCacheDiskLimit) {
 		t.Fatalf("partial copy acknowledged failed input: n=%d err=%v", n, err)
 	}
 	if q := c.quota.snapshot(); q.Used != 2 || q.Reserved != 1 {
@@ -56,7 +56,7 @@ func TestPartialCacheWritePersistsPublishedRangesAndRetriesExactly(t *testing.T)
 		t.Errorf("persisted ranges lost partial publication or advertised missing bytes: %+v", persisted.Rs)
 	}
 	c.quota.cancel(1)
-	if n, err := dl.streamChunk(0, 4); err != nil || n != 2 {
+	if n, err := dl.streamChunk(0, 4, false); err != nil || n != 2 {
 		t.Fatalf("retry did not resume only missing bytes: n=%d err=%v", n, err)
 	}
 	got := make([]byte, len(want))

@@ -36,6 +36,9 @@ type StreamReader interface {
 // StreamSessionOptions bounds one logical stream session. Zero values select
 // the production defaults. MaxAttempts includes the initial connection.
 type StreamSessionOptions struct {
+	// EndExclusive bounds an inspection session, including any retries.
+	// Zero keeps the normal open-ended playback session.
+	EndExclusive    int64
 	MaxAttempts     int
 	IdleTimeout     time.Duration
 	StallTimeout    time.Duration
@@ -614,11 +617,18 @@ func (m *Manager) openStreamUntracked(
 		return nil, fmt.Errorf("file %s has invalid size %d", filename, file.Size)
 	}
 
-	session, err := newStreamSessionWithOptions(ctx, file.Size, offset, func(
+	end := file.Size
+	if options.EndExclusive != 0 {
+		if options.EndExclusive <= offset || options.EndExclusive > file.Size {
+			return nil, fmt.Errorf("invalid stream end %d for offset %d and size %d", options.EndExclusive, offset, file.Size)
+		}
+		end = options.EndExclusive
+	}
+	session, err := newStreamSessionWithOptions(ctx, end, offset, func(
 		bodyCtx context.Context,
 		start int64,
 	) (io.ReadCloser, error) {
-		return m.openManagerStreamBody(bodyCtx, entry, filename, start, file.Size, client)
+		return m.openManagerStreamBody(bodyCtx, entry, filename, start, end, client)
 	}, nil, options)
 	if err != nil {
 		return nil, err

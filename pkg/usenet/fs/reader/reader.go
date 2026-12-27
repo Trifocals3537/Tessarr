@@ -205,7 +205,7 @@ func (sr *StreamingReader) readAtPlain(ctx context.Context, p []byte, off int64)
 	// this session's stale queued hints, but it must never discard read-ahead
 	// requested by another viewer sharing the same StreamingReader.
 	session := prefetchSessionFromContext(ctx)
-	if !isRecoveryProbe(ctx) {
+	if !isRecoveryProbe(ctx) && ctx.Value(noReadAheadKey{}) == nil {
 		if session != nil && session.observeRead(startSeg, endSeg, sr.config.PrefetchAhead) {
 			sr.fetcher.CancelPendingPrefetch(session)
 		}

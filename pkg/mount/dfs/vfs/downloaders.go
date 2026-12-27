@@ -15,6 +15,7 @@ import (
 	"github.com/Trifocals3537/tessarr/pkg/manager"
 	fuseconfig "github.com/Trifocals3537/tessarr/pkg/mount/dfs/config"
 	"github.com/Trifocals3537/tessarr/pkg/mount/dfs/vfs/ranges"
+	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
 )
 
 const (
@@ -68,7 +69,7 @@ type Downloaders struct {
 	retries       int
 	// openStream is an internal seam for deterministic stream-session tests.
 	// Production uses Manager.OpenStreamUntrackedWithOptions.
-	openStream func(context.Context, int64) (manager.StreamReader, error)
+	openStream func(ctx context.Context, offset, endExclusive int64) (manager.StreamReader, error)
 	// runDownloader is an internal seam for deterministic scheduler tests. A
 	// nil value uses downloader.run in production.
 	runDownloader func(*downloader) (int64, error)
@@ -199,7 +200,7 @@ func NewDownloaders(ctx context.Context, mgr *manager.Manager, item *CacheItem, 
 		// streamID is populated lazily when the first read occurs.
 		streamID: "",
 	}
-	dls.openStream = func(streamCtx context.Context, offset int64) (manager.StreamReader, error) {
+	dls.openStream = func(streamCtx context.Context, offset, endExclusive int64) (manager.StreamReader, error) {
 		dls.mu.Lock()
 		streamID := dls.streamID
 		dls.mu.Unlock()
@@ -208,7 +209,7 @@ func NewDownloaders(ctx context.Context, mgr *manager.Manager, item *CacheItem, 
 			item.entry,
 			item.filename,
 			offset,
-			manager.StreamSessionOptions{MaxAttempts: retries},
+			manager.StreamSessionOptions{MaxAttempts: retries, EndExclusive: endExclusive},
 		)
 	}
 	dls.touchActivity() // Initialize activity timestamp
@@ -419,6 +420,14 @@ func (dls *Downloaders) getLastErr() error {
 	return dls.lastErr
 }
 
+// Limit a small NZB header or trailer read before DFS expands it into a
+// playback window. A follow-up read can extend the same downloader normally.
+func (dls *Downloaders) inspection(start, end int64) bool {
+	return end > start && end-start <= reader.ProbeSize &&
+		(start == 0 || end == dls.item.info.Size) &&
+		dls.item.entry != nil && dls.item.entry.IsNZB()
+}
+
 // ensureDownloaderLocked finds or creates a downloader for the range.
 // It extends the requested range by readAheadSize before clipping to missing
 // data, so the downloader's target always stays ahead of the read position.
@@ -427,7 +436,7 @@ func (dls *Downloaders) ensureDownloaderLocked(r ranges.Range, priority bool) er
 	// Priority reads fetch only the missing bytes they actually need (no
 	// read-ahead extension) so they complete and release the connection fast.
 	// Bulk reads extend by read-ahead then clip to actual missing bytes.
-	if priority {
+	if priority || dls.inspection(r.Pos, r.End()) {
 		r = dls.item.FindMissing(r)
 	} else {
 		r = dls.extendAndFindMissingRangeLocked(r)
@@ -753,7 +762,7 @@ func (dls *Downloaders) kickWaiters() {
 	dls.removeClosed()
 	for _, w := range remaining {
 		var missing ranges.Range
-		if w.priority {
+		if w.priority || dls.inspection(w.r.Pos, w.r.End()) {
 			missing = dls.item.FindMissing(w.r)
 		} else {
 			missing = dls.extendAndFindMissingRangeLocked(w.r)
@@ -1085,8 +1094,7 @@ func (dl *downloader) run() (totalBytes int64, err error) {
 			continue
 		}
 
-		// Calculate chunk boundaries
-		// Always download at least chunkSize to amortize cache bookkeeping.
+		// Download at least chunkSize to amortize cache bookkeeping.
 		chunkEnd := min(start+chunkSize, fileSize)
 
 		// Ensure we're downloading something meaningful
@@ -1094,7 +1102,7 @@ func (dl *downloader) run() (totalBytes int64, err error) {
 			continue
 		}
 
-		written, chunkErr := dl.downloadChunk(start, chunkEnd)
+		written, chunkErr := dl.downloadChunk(start, chunkEnd, targetEnd)
 		totalBytes += written
 
 		if chunkErr != nil {
@@ -1154,9 +1162,13 @@ func (dl *downloader) waitForWork() bool {
 // downloadChunk downloads one adaptive cache chunk. Provider retries, exact
 // offset resume, and backoff are owned by the persistent stream session; DFS
 // must not multiply that budget with another outer retry loop.
-func (dl *downloader) downloadChunk(start, end int64) (int64, error) {
+func (dl *downloader) downloadChunk(start, end, targetEnd int64) (int64, error) {
+	// Leave the adaptive playback chunk size untouched by small inspections.
+	if dl.stream == nil && dl.dls.inspection(start, targetEnd) {
+		return dl.streamChunk(start, targetEnd, true)
+	}
 	chunkLen := end - start
-	written, err := dl.streamChunk(start, end)
+	written, err := dl.streamChunk(start, end, false)
 	if err == nil {
 		dl.adjustChunkSize(chunkLen, written, true)
 		return written, nil
@@ -1186,7 +1198,7 @@ func (dl *downloader) isActive() bool {
 	return active
 }
 
-func (dl *downloader) streamChunk(start, end int64) (int64, error) {
+func (dl *downloader) streamChunk(start, end int64, inspection bool) (int64, error) {
 	dl.mu.Lock()
 	if dl.stopped {
 		dl.mu.Unlock()
@@ -1220,7 +1232,14 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 		offset: missingRange.Pos,
 	}
 
-	stream, err := dl.streamAt(missingRange.Pos)
+	var endExclusive int64
+	if inspection {
+		endExclusive = missingRange.End()
+		// A concurrent follow-up can extend maxOffset before we go idle.
+		// Never seek the bounded session past its original end.
+		defer dl.closeStream()
+	}
+	stream, err := dl.streamAt(missingRange.Pos, endExclusive)
 	if err == nil {
 		_, err = io.CopyN(writer, stream, missingRange.Size)
 	}
@@ -1268,12 +1287,12 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 	return writer.written, nil
 }
 
-func (dl *downloader) streamAt(offset int64) (manager.StreamReader, error) {
+func (dl *downloader) streamAt(offset, endExclusive int64) (manager.StreamReader, error) {
 	if dl.stream == nil {
 		if dl.dls.openStream == nil {
 			return nil, errors.New("DFS stream opener is not configured")
 		}
-		stream, err := dl.dls.openStream(dl.ctx, offset)
+		stream, err := dl.dls.openStream(dl.ctx, offset, endExclusive)
 		if err != nil {
 			return nil, err
 		}

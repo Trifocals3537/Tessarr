@@ -8,7 +8,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
-	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +20,6 @@ import (
 	"github.com/Trifocals3537/tessarr/internal/logger"
 	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/Trifocals3537/tessarr/internal/safepath"
-	"github.com/Trifocals3537/tessarr/internal/utils"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 	"github.com/Trifocals3537/tessarr/pkg/usenet/fs"
 	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
@@ -65,40 +64,25 @@ type fsEntry struct {
 	readerErr     error                   // Error from reader creation (if any)
 	wrapReader    func(fs.PrefetchableReaderAt) fs.PrefetchableReaderAt
 	refCount      atomic.Int32
-	lastAccessed  atomic.Int64 // Unix timestamp
+	closed        atomic.Bool
+	key           string
+	metadataBytes int64
+	idleSince     time.Time
+	playback      atomic.Bool
+	rangeMu       sync.Mutex
+	nextOffsets   [4]int64
 }
-
-// fsEntryTombstone marks an entry claimed for teardown. Once refCount holds
-// this value no new stream can acquire the entry (see acquire), which is what
-// makes cleanup safe against a concurrent Stream that already Load()ed the
-// entry from the map.
-const fsEntryTombstone = int32(-1 << 30)
 
 func (fe *fsEntry) cleanup() {
+	if fe.closed.Swap(true) {
+		return
+	}
+	// Shutdown can overlap lazy initialization. Wait for the creator or
+	// prevent a late open, and leave the published reader fields immutable.
+	fe.readerOnce.Do(func() {})
 	if fe.readerCleanup != nil {
 		fe.readerCleanup()
-		fe.readerCleanup = nil
-		fe.reader = nil
 	}
-}
-
-// acquire takes a reference unless the entry has been claimed for teardown.
-func (fe *fsEntry) acquire() bool {
-	for {
-		n := fe.refCount.Load()
-		if n < 0 {
-			return false
-		}
-		if fe.refCount.CompareAndSwap(n, n+1) {
-			return true
-		}
-	}
-}
-
-// claimForCleanup atomically claims an idle (refCount == 0) entry for
-// teardown, fencing out any future acquire.
-func (fe *fsEntry) claimForCleanup() bool {
-	return fe.refCount.CompareAndSwap(0, fsEntryTombstone)
 }
 
 // getOrCreateReader returns the shared reader, creating it lazily on first use.
@@ -142,10 +126,8 @@ func (fe *fsEntry) getOrCreateReader() (fs.PrefetchableReaderAt, int64, error) {
 	if fe.readerErr != nil {
 		return nil, 0, fe.readerErr
 	}
-	// cleanup() nils the reader after the Once has fired; a caller racing a
-	// shutdown-path cleanup must get an error, not a nil interface.
-	if fe.reader == nil {
-		return nil, 0, fmt.Errorf("reader has been closed")
+	if fe.closed.Load() || fe.reader == nil {
+		return nil, 0, io.ErrClosedPipe
 	}
 	return fe.reader, fe.readerSize, nil
 }
@@ -174,11 +156,12 @@ func (n *noPrefetchReader) Prefetch(ctx context.Context, off, length int64) {
 }
 
 type contextSectionReader struct {
-	ctx   context.Context
-	r     fs.PrefetchableReaderAt
-	base  int64
-	limit int64
-	off   int64
+	ctx            context.Context
+	r              fs.PrefetchableReaderAt
+	base           int64
+	limit          int64
+	off            int64
+	firstReadLimit int64
 }
 
 func newContextSectionReader(ctx context.Context, r fs.PrefetchableReaderAt, off, length int64) *contextSectionReader {
@@ -199,6 +182,9 @@ func (r *contextSectionReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	remaining := r.limit - r.off
+	if r.off == 0 && r.firstReadLimit > 0 {
+		remaining = min(remaining, r.firstReadLimit)
+	}
 	if int64(len(p)) > remaining {
 		p = p[:int(remaining)]
 	}
@@ -230,7 +216,10 @@ type Usenet struct {
 	failureProbe             func(context.Context, string, string, int64) error
 	contentVerifySlots       chan struct{} // Deep repair probes are serialized to protect playback.
 
-	fs *xsync.Map[string, *fsEntry]
+	fs           *xsync.Map[string, *fsEntry]
+	fsMu         sync.Mutex
+	idleReaders  []*fsEntry
+	idleMetadata int64
 
 	watcherMu       sync.Mutex
 	claimScanner    *NZBClaimScanner
@@ -424,17 +413,11 @@ func (u *Usenet) getOrCreateEntryInternal(ctx context.Context, nzoID, filename s
 		}
 	}
 
-	// Fast path: entry already exists and isn't being torn down. acquire() (a
-	// CAS, not a blind Add) is what closes the race against cleanupIdleFS:
-	// once the janitor claims an idle entry no new reference can be taken, so
-	// a stream can never end up on an entry whose reader is being closed.
-	if entry, ok := u.fs.Load(key); ok && entry.acquire() {
-		entry.lastAccessed.Store(utils.NowUnix())
+	if entry := u.pinReader(key, nil); entry != nil {
 		return entry, key, nil
 	}
 
-	// Slow path: need to create entry
-	file, err := u.getFile(nzoID, filename)
+	file, err := u.loadFile(nzoID, filename, true)
 	if err != nil {
 		return nil, key, err
 	}
@@ -449,49 +432,20 @@ func (u *Usenet) getOrCreateEntryInternal(ctx context.Context, nzoID, filename s
 		return nil, key, err
 	}
 
-	// Atomically store only if key doesn't exist (prevents race condition)
-	for {
-		actual, loaded := u.fs.LoadOrStore(key, newEntry)
-		if !loaded {
-			// We won the race - use our new entry
-			newEntry.refCount.Add(1)
-			newEntry.lastAccessed.Store(utils.NowUnix())
-			return newEntry, key, nil
-		}
-		// Another goroutine created the entry first - use theirs.
-		// Our newEntry was never used (readers are lazy), GC reclaims it.
-		if actual.acquire() {
-			actual.lastAccessed.Store(utils.NowUnix())
-			return actual, key, nil
-		}
-		// The mapped entry is claimed for teardown; the janitor removes it
-		// from the map immediately after claiming, so retry until our entry
-		// can be stored.
-		if err := ctx.Err(); err != nil {
-			return nil, key, err
-		}
-		runtime.Gosched()
+	if err := ctx.Err(); err != nil {
+		return nil, key, err
 	}
+	newEntry.metadataBytes = readerMetadataBytes(file)
+	// A concurrent open may have won. Readers are lazy, so a losing entry
+	// owns no workers, file descriptors or buffers.
+	entry := u.pinReader(key, newEntry)
+	if entry == nil {
+		return nil, key, u.ctx.Err()
+	}
+	return entry, key, nil
 }
 
-// releaseFS releases an fs entry using a pre-computed key (avoids redundant allocation).
-func (u *Usenet) releaseFS(key string) {
-	entry, ok := u.fs.Load(key)
-	if !ok {
-		return
-	}
-
-	entry.refCount.Add(-1)
-	entry.lastAccessed.Store(utils.NowUnix())
-}
-
-// cleanupIdleFS removes sessions with refCount=0 that haven't been used recently.
-// It exits with the owning Usenet instance instead of surviving config resets.
 func (u *Usenet) cleanupIdleFS(ctx context.Context, interval time.Duration) {
-	// Keep a warm reader through short pauses, then tear it down. Usenet segment
-	// buffering is only for active latency hiding; stale buffers should disappear
-	// quickly instead of behaving like a VFS cache.
-	const idleThreshold = int64(120) // 2 minutes idle
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -502,26 +456,8 @@ func (u *Usenet) cleanupIdleFS(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			now := utils.NowUnix()
-
-			u.fs.Range(func(key string, entry *fsEntry) bool {
-				if entry.refCount.Load() == 0 {
-					lastUsed := entry.lastAccessed.Load()
-					if now-lastUsed > idleThreshold {
-						// Claim before touching anything: the CAS fences out a
-						// concurrent Stream that already Load()ed this entry from
-						// the map (it will fail acquire() and create a fresh
-						// entry). Delete from the map before the (potentially
-						// slow) cleanup so waiting creators aren't stalled.
-						if entry.claimForCleanup() {
-							u.fs.Delete(key)
-							entry.cleanup()
-						}
-					}
-				}
-				return true
-			})
+		case now := <-ticker.C:
+			u.expireIdleReaders(now)
 		}
 	}
 }
@@ -953,11 +889,19 @@ func (u *Usenet) close() error {
 	// Cleanup all active FS entries (fetcher.Close() now completes quickly
 	// because connections were already force-closed above)
 	if u.fs != nil {
-		u.fs.Range(func(key string, entry *fsEntry) bool {
-			entry.cleanup()
+		u.fsMu.Lock()
+		var entries []*fsEntry
+		u.fs.Range(func(_ string, entry *fsEntry) bool {
+			entries = append(entries, entry)
 			return true
 		})
 		u.fs.Clear()
+		u.idleReaders = nil
+		u.idleMetadata = 0
+		u.fsMu.Unlock()
+		for _, entry := range entries {
+			entry.cleanup()
+		}
 	}
 	if u.recovery != nil {
 		closeErr = errors.Join(closeErr, u.recovery.Close())
@@ -971,44 +915,26 @@ func (u *Usenet) close() error {
 }
 
 func (u *Usenet) getFile(nzoID, filename string) (*storage.NZBFile, error) {
-	files, err := u.getFiles(nzoID, []string{filename})
-	if err != nil {
-		return nil, err
-	}
-	file := files[filename]
-	if file == nil {
-		return nil, fmt.Errorf("file %s not found in NZB %s", filename, nzoID)
-	}
-	return file, nil
+	return u.loadFile(nzoID, filename, false)
 }
 
-func (u *Usenet) getFiles(nzoID string, filenames []string) (map[string]*storage.NZBFile, error) {
+func (u *Usenet) loadFile(nzoID, filename string, retain bool) (*storage.NZBFile, error) {
 	nzb, err := u.nzbStorage.GetNZB(nzoID)
 	if err != nil {
 		return nil, fmt.Errorf("metadata load failed: %w", err)
 	}
-
-	requested := make(map[string]struct{}, len(filenames))
-	for _, filename := range filenames {
-		requested[filename] = struct{}{}
+	source := nzb.GetFileByName(filename)
+	if source == nil {
+		return nil, fmt.Errorf("file %s not found in NZB %s", filename, nzoID)
 	}
-
-	files := make(map[string]*storage.NZBFile, len(requested))
-	for i := range nzb.Files {
-		source := nzb.Files[i]
-		if source.IsDeleted {
-			continue
-		}
-		if _, ok := requested[source.Name]; !ok {
-			continue
-		}
-		file := source
-		if file.NzbID == "" {
-			file.NzbID = nzoID
-		}
-		files[file.Name] = &file
+	file := *source
+	if file.NzbID == "" {
+		file.NzbID = nzoID
 	}
-	return files, nil
+	if retain && len(nzb.Files) > 1 {
+		file.Segments = compactSegments(file.Segments)
+	}
+	return &file, nil
 }
 
 func (u *Usenet) preStreamChecks(file *storage.NZBFile) error {
@@ -1118,12 +1044,30 @@ func (u *Usenet) streamInternal(ctx context.Context, nzoID, filename string, sta
 	if u.prefetchSize > 0 && prefetchLen > u.prefetchSize {
 		prefetchLen = u.prefetchSize
 	}
+	probe := false
 	if allowFailed {
 		ctx = reader.WithRecoveryProbe(ctx)
+	} else {
+		probe = ufsEntry.inspection(rangeStart, rangeEnd+1)
+		if probe {
+			ctx = reader.WithoutReadAhead(ctx)
+		} else {
+			ufsEntry.playback.Store(true)
+		}
 	}
 	section := newContextSectionReader(ctx, readerAt, rangeStart, length)
-	if !allowFailed {
+	if !allowFailed && !probe {
 		readerAt.Prefetch(section.ctx, rangeStart, prefetchLen)
+		if rangeStart > 0 {
+			// Deliver the cached remainder of a probed article immediately
+			// while the full playback window fills. Another viewer can seek
+			// between the probe and playback, so use the actual map here.
+			segments := ufsEntry.volumes[0].Segments
+			i := sort.Search(len(segments), func(i int) bool { return segments[i].EndOffset >= rangeStart })
+			if i < len(segments) && segments[i].StartOffset < rangeStart {
+				section.firstReadLimit = segments[i].EndOffset - rangeStart + 1
+			}
+		}
 	}
 	buf := acquireStreamBuffer()
 	defer releaseStreamBuffer(buf)
@@ -1289,7 +1233,14 @@ func (u *Usenet) PreCache(ctx context.Context, nzoID, filename string) error {
 // Stats returns nntp statistics
 func (u *Usenet) Stats() map[string]any {
 	stats := u.nntp.Stats()
+	if stats == nil {
+		return nil
+	}
+	u.fsMu.Lock()
 	stats["readers"] = u.fs.Size()
+	stats["idle_readers"] = len(u.idleReaders)
+	stats["idle_reader_metadata_bytes"] = u.idleMetadata
+	u.fsMu.Unlock()
 	stats["nzb_storage"] = u.nzbStorage.Stats()
 	if u.bufferPools != nil {
 		stats["buffers"] = u.bufferPools.Stats()

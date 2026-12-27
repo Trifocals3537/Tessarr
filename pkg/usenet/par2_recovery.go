@@ -154,10 +154,7 @@ func (h recoveryHost) Published(target recovery.Target) {
 	// Idle cached readers may remember a failed segment. Active readers retain
 	// their pinned entry and see the new patch through the dynamic overlay.
 	if h.u.fs != nil {
-		if entry, ok := h.u.fs.Load(key); ok && entry.claimForCleanup() {
-			h.u.fs.Delete(key)
-			entry.cleanup()
-		}
+		h.u.invalidateIdleReader(key)
 	}
 }
 

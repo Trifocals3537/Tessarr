@@ -162,7 +162,7 @@ func testCleanupPressureWriterCycle(t *testing.T) {
 	dls := &Downloaders{parentCtx: parent, ctx: session, cancel: cancelSession, item: item}
 	item.downloaders = dls
 	started := make(chan struct{})
-	dls.openStream = func(ctx context.Context, offset int64) (manager.StreamReader, error) {
+	dls.openStream = func(ctx context.Context, offset, _ int64) (manager.StreamReader, error) {
 		return &pressureTrailingStream{Reader: bytes.NewReader([]byte{2}), ctx: ctx, started: started}, nil
 	}
 	dls.mu.Lock()

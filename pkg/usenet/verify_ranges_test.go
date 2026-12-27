@@ -35,6 +35,18 @@ import (
 
 type exactRangeReaderFunc func(context.Context, []byte, int64) (int, error)
 
+type playbackWriter struct {
+	bytes.Buffer
+	firstWrite int
+}
+
+func (w *playbackWriter) Write(p []byte) (int, error) {
+	if w.firstWrite == 0 {
+		w.firstWrite = len(p)
+	}
+	return w.Buffer.Write(p)
+}
+
 func (f exactRangeReaderFunc) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	return f(ctx, p, off)
 }
@@ -230,6 +242,78 @@ func TestRangeNNTPReaderHelper(t *testing.T) {
 	}
 	u.nntp = client
 	defer func() { _ = u.Close(); _ = listener.Close(); <-acceptDone; connections.Wait() }()
+	t.Run("header probe then playback", func(t *testing.T) {
+		connections, prefetch := u.maxConnections, u.prefetchSize
+		u.maxConnections, u.prefetchSize = 2, 16<<20
+		defer func() { u.maxConnections, u.prefetchSize = connections, prefetch }()
+		const chunk = 128 << 10
+		file := storage.NZBFile{NzbID: testNZBID, Name: "probe.mkv", Size: 4 * chunk}
+		var want []byte
+		mu.Lock()
+		for i := range 4 {
+			id := "probe-" + strconv.Itoa(i) + "@fixture"
+			bodies[id] = bytes.Repeat([]byte{byte(i + 1)}, chunk)
+			want = append(want, bodies[id]...)
+			file.Segments = append(file.Segments, storage.NZBSegment{
+				MessageID: id, Number: i + 1, Bytes: chunk,
+				StartOffset: int64(i * chunk), EndOffset: int64((i+1)*chunk - 1),
+			})
+		}
+		mu.Unlock()
+		if err := u.nzbStorage.AddNZB(&storage.NZB{ID: testNZBID, Name: "fixture", Files: []storage.NZBFile{file}}); err != nil {
+			t.Fatal(err)
+		}
+		var got playbackWriter
+		const head = 16 << 10
+		if err := u.Stream(t.Context(), testNZBID, file.Name, 0, head-1, &got); err != nil || !bytes.Equal(got.Bytes(), want[:head]) {
+			t.Fatalf("header read: %v, bytes %d", err, got.Len())
+		}
+		key := fsKey(testNZBID, file.Name)
+		entry, ok := u.fs.Load(key)
+		if !ok || entry.playback.Load() {
+			t.Fatal("expected a reusable probe reader")
+		}
+		attempts := func(i int) int {
+			mu.Lock()
+			defer mu.Unlock()
+			return bodyAttempts[file.Segments[i].MessageID]
+		}
+		if attempts(0) != 1 || attempts(1)+attempts(2)+attempts(3) != 0 {
+			t.Fatal("probe fetched unrequested articles")
+		}
+		// An interleaved seek by a second viewer must not obscure the
+		// original viewer's adjacent range or trigger its own read-ahead.
+		if err := u.Stream(t.Context(), testNZBID, file.Name, 3*head, 4*head-1, io.Discard); err != nil || entry.playback.Load() {
+			t.Fatalf("independent short read: %v", err)
+		}
+		// The next adjacent range must restore the full playback window
+		// even though the first article is still cached.
+		if err := u.Stream(t.Context(), testNZBID, file.Name, head, 2*head-1, &got); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for attempts(3) == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if !entry.playback.Load() || attempts(3) != 1 {
+			t.Fatal("sequential ranges did not restore read-ahead")
+		}
+		if err := u.Stream(t.Context(), testNZBID, file.Name, file.Size-head, file.Size-1, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		got.firstWrite = 0
+		if err := u.Stream(t.Context(), testNZBID, file.Name, 2*head, file.Size-1, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+			t.Fatalf("playback after probe: %v, bytes %d", err, got.Len())
+		}
+		if got.firstWrite != chunk-2*head {
+			t.Fatalf("first playback write = %d, want the cached article remainder", got.firstWrite)
+		}
+		for i := range 4 {
+			if attempts(i) != 1 {
+				t.Fatalf("article %d requested %d times", i, attempts(i))
+			}
+		}
+	})
 	t.Run("retained reader recovery", func(t *testing.T) {
 		now := time.Unix(1700000000, 0)
 		u.failureNow = func() time.Time { return now }

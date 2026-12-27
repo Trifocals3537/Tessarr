@@ -138,7 +138,15 @@ allowed by TorBox.
 }
 ```
 
-Prefetch buffer for smoother playback. Higher = smoother but more memory.
+Tessarr uses this window during playback. A standalone range of up to
+64 KiB fetches only the articles needed for that range. Larger reads and
+consecutive ranges use the configured window, even when each range is small.
+
+Tessarr keeps up to 64 idle readers with a combined estimated metadata
+budget of 128 MiB. Each reader retains the segment map for its file.
+Under pressure, Tessarr evicts idle inspection readers before recent playback
+readers. Active streams and the shared data buffers have separate lifetimes.
+The idle limits do not cap total process memory.
 
 ### Connection Idle Timeout
 

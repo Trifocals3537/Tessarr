@@ -8,9 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Trifocals3537/tessarr/internal/config"
 	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/pkg/manager"
 	"github.com/Trifocals3537/tessarr/pkg/mount/dfs/vfs/ranges"
+	"github.com/Trifocals3537/tessarr/pkg/storage"
+	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
 )
 
 const (
@@ -468,6 +471,87 @@ func (s *dfsTestStream) Close() error {
 	return nil
 }
 
+func TestNZBHeaderInspectionThenSequentialPlayback(t *testing.T) {
+	const head = 16 * testKiB
+	data := bytes.Repeat([]byte("ABCDEFGH"), 1<<19)
+	c := newQuotaTestCache(t, t.TempDir(), 0)
+	item := newQuotaTestItem(t, c, "entry/video.mkv", int64(len(data)))
+	item.entry = &storage.Entry{Protocol: config.ProtocolNZB}
+	dls := &Downloaders{ctx: t.Context(), item: item, chunkSize: testMiB, readAheadSize: testMiB}
+	dl := schedulerTestDownloader(dls, 0, 0, false)
+	dls.dls = []*downloader{dl}
+	defer dl.close()
+	var ends []int64
+	dls.openStream = func(_ context.Context, offset, end int64) (manager.StreamReader, error) {
+		ends = append(ends, end)
+		if end == 0 {
+			end = int64(len(data))
+		}
+		return newDFSTestStream(data[:end], offset), nil
+	}
+	if err := dls.ensureDownloaderLocked(ranges.Range{Size: head}, false); err != nil || getMaxOffset(dl) != head {
+		t.Fatalf("probe extended to %d: %v", getMaxOffset(dl), err)
+	}
+	close(dl.quit) // Leave the loop as soon as the requested range is filled.
+	if n, err := dl.run(); err != nil || n != head || dl.stream != nil || dl.currentChunkSize != 4*testMiB {
+		t.Fatalf("probe expanded, resized the playback window or kept a session: %d bytes, %v", n, err)
+	}
+	if err := dls.ensureDownloaderLocked(ranges.Range{Pos: head, Size: head}, false); err != nil || getMaxOffset(dl) != 2*head+testMiB {
+		t.Fatalf("playback did not restore DFS read-ahead: %d, %v", getMaxOffset(dl), err)
+	}
+	for _, r := range [][2]int64{{head, testMiB}, {testMiB, 2 * testMiB}} {
+		if _, err := dl.streamChunk(r[0], r[1], false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(ends) != 2 || ends[0] != head || ends[1] != 0 {
+		t.Fatalf("session bounds = %v, want one probe then one persistent playback stream", ends)
+	}
+	got := make([]byte, 2*testMiB)
+	if n, err := item.buf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, data[:len(got)]) {
+		t.Fatalf("data changed at the probe boundary: %d, %v", n, err)
+	}
+}
+
+func TestNZBOverlappingHeaderInspection(t *testing.T) {
+	const head = 16 * testKiB
+	item := newQuotaTestItem(t, newQuotaTestCache(t, t.TempDir(), 0), "entry/video.mkv", 128*testMiB)
+	item.entry = &storage.Entry{Protocol: config.ProtocolNZB}
+	dls := &Downloaders{ctx: t.Context(), item: item, chunkSize: 4 * testMiB, readAheadSize: testMiB}
+	dl := schedulerTestDownloader(dls, 0, 0, false)
+	dls.dls = []*downloader{dl}
+	defer dl.close()
+	close(dl.quit) // Return from run after each requested range is filled.
+
+	data := make([]byte, 2*head+dls.chunkSize)
+	var start, limit int64
+	var disabled bool
+	dls.openStream = func(ctx context.Context, offset, end int64) (manager.StreamReader, error) {
+		start, limit = offset, end
+		disabled = reader.ReadAheadDisabled(ctx)
+		return newDFSTestStream(data, offset), nil
+	}
+	for _, end := range []int64{head, 2 * head} {
+		if err := dls.ensureDownloaderLocked(ranges.Range{Size: end}, isProbeRead(0, end, item.info.Size)); err != nil {
+			t.Fatal(err)
+		}
+		n, err := dl.run()
+		if start != end-head || limit != end || n != head || err != nil {
+			t.Fatalf("header [0,%d) opened [%d,%d), wrote %d: %v", end, start, limit, n, err)
+		}
+	}
+	if !disabled {
+		t.Fatal("overlapping header allowed Usenet read-ahead")
+	}
+	// A genuine continuation on the same downloader must resume playback.
+	if err := dls.ensureDownloaderLocked(ranges.Range{Pos: 2 * head, Size: head}, false); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := dl.run(); err != nil || start != 2*head || limit != 0 || disabled || n != dls.chunkSize {
+		t.Fatalf("playback opened [%d,%d), disabled=%t, wrote %d: %v", start, limit, disabled, n, err)
+	}
+}
+
 func TestDownloaderReusesPersistentStreamAcrossChunks(t *testing.T) {
 	data := []byte("abcdefgh")
 	cache := newQuotaTestCache(t, t.TempDir(), 0)
@@ -476,17 +560,17 @@ func TestDownloaderReusesPersistentStreamAcrossChunks(t *testing.T) {
 	defer cancel()
 	dls := &Downloaders{ctx: ctx, cancel: cancel, item: item}
 	var opened []*dfsTestStream
-	dls.openStream = func(_ context.Context, offset int64) (manager.StreamReader, error) {
+	dls.openStream = func(_ context.Context, offset, _ int64) (manager.StreamReader, error) {
 		stream := newDFSTestStream(data, offset)
 		opened = append(opened, stream)
 		return stream, nil
 	}
 	dl := schedulerTestDownloader(dls, 0, int64(len(data)), false)
 
-	if written, err := dl.streamChunk(0, 4); err != nil || written != 4 {
+	if written, err := dl.streamChunk(0, 4, false); err != nil || written != 4 {
 		t.Fatalf("first chunk = %d, %v", written, err)
 	}
-	if written, err := dl.streamChunk(4, 8); err != nil || written != 4 {
+	if written, err := dl.streamChunk(4, 8, false); err != nil || written != 4 {
 		t.Fatalf("second chunk = %d, %v", written, err)
 	}
 	if len(opened) != 1 {
@@ -511,17 +595,17 @@ func TestDownloaderRepositionsPersistentStreamForDisjointRange(t *testing.T) {
 	defer cancel()
 	dls := &Downloaders{ctx: ctx, cancel: cancel, item: item}
 	openCount := 0
-	dls.openStream = func(_ context.Context, offset int64) (manager.StreamReader, error) {
+	dls.openStream = func(_ context.Context, offset, _ int64) (manager.StreamReader, error) {
 		openCount++
 		return newDFSTestStream(data, offset), nil
 	}
 	dl := schedulerTestDownloader(dls, 4, int64(len(data)), true)
 	defer dl.close()
 
-	if _, err := dl.streamChunk(4, 8); err != nil {
+	if _, err := dl.streamChunk(4, 8, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dl.streamChunk(0, 4); err != nil {
+	if _, err := dl.streamChunk(0, 4, false); err != nil {
 		t.Fatal(err)
 	}
 	if openCount != 1 {
@@ -535,13 +619,13 @@ func TestDownloaderRejectsTruncatedPersistentStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	dls := &Downloaders{ctx: ctx, cancel: cancel, item: item}
-	dls.openStream = func(_ context.Context, offset int64) (manager.StreamReader, error) {
+	dls.openStream = func(_ context.Context, offset, _ int64) (manager.StreamReader, error) {
 		return newDFSTestStream([]byte("ab"), offset), nil
 	}
 	dl := schedulerTestDownloader(dls, 0, 4, false)
 	defer dl.close()
 
-	written, err := dl.streamChunk(0, 4)
+	written, err := dl.streamChunk(0, 4, false)
 	if written != 2 || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("truncated chunk = %d, %v", written, err)
 	}

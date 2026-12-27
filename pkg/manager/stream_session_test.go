@@ -491,6 +491,31 @@ func TestStreamSessionSeekValidation(t *testing.T) {
 	}
 }
 
+func TestInspectionSessionBounds(t *testing.T) {
+	mgr := &Manager{}
+	entry := &storage.Entry{Files: map[string]*storage.File{"video": {Size: 1 << 30}}}
+	for _, end := range []int64{0, 16384, 1 << 30, -1, 1024, (1 << 30) + 1} {
+		s, err := mgr.OpenStreamUntrackedWithOptions(t.Context(), entry, "video", 1024, StreamSessionOptions{EndExclusive: end})
+		if end != 0 && (end <= 1024 || end > 1<<30) {
+			if err == nil {
+				t.Fatalf("accepted invalid end %d", end)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := end
+		if want == 0 {
+			want = 1 << 30
+		}
+		if s.Size() != want {
+			t.Fatalf("session boundary %d, want %d", s.Size(), want)
+		}
+		_ = s.Close()
+	}
+}
+
 func TestOpenStreamTracksUntilClose(t *testing.T) {
 	mgr := &Manager{activeStreams: xsync.NewMap[string, *ActiveStream]()}
 	entry := &storage.Entry{

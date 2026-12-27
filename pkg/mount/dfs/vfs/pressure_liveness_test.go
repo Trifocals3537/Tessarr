@@ -36,7 +36,7 @@ func testDownloadDuringTeardown(t *testing.T, mode string) {
 		return 0, dl.ctx.Err()
 	}
 	dls.mu.Lock()
-	if err := dls.newDownloaderLocked(ranges.Range{Pos: 0, Size: 1}, 1, false); err != nil {
+	if err := dls.newDownloaderLocked(ranges.Range{Pos: 0, Size: 1}, false, false); err != nil {
 		t.Fatal(err)
 	}
 	dl := dls.dls[0]
@@ -162,11 +162,11 @@ func testCleanupPressureWriterCycle(t *testing.T) {
 	dls := &Downloaders{parentCtx: parent, ctx: session, cancel: cancelSession, item: item}
 	item.downloaders = dls
 	started := make(chan struct{})
-	dls.openStream = func(ctx context.Context, offset int64) (manager.StreamReader, error) {
+	dls.openStream = func(ctx context.Context, offset, _ int64) (manager.StreamReader, error) {
 		return &pressureTrailingStream{Reader: bytes.NewReader([]byte{2}), ctx: ctx, started: started}, nil
 	}
 	dls.mu.Lock()
-	if err := dls.newDownloaderLocked(ranges.Range{Pos: 2, Size: 1}, 3, false); err != nil {
+	if err := dls.newDownloaderLocked(ranges.Range{Pos: 2, Size: 1}, false, false); err != nil {
 		t.Fatal(err)
 	}
 	dls.mu.Unlock()

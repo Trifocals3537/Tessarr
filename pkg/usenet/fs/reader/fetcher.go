@@ -34,6 +34,7 @@ type SegmentFetcher struct {
 	// Background prefetch
 	prefetch        *prefetchScheduler
 	prefetchWorkers int
+	prefetchOnce    sync.Once
 	prefetchWg      sync.WaitGroup
 
 	// Lifecycle
@@ -80,14 +81,7 @@ func NewSegmentFetcher(
 	// callers such as ffprobe can jump to the tail while head read-ahead is
 	// still running; reserving at least one slot prevents background prefetch
 	// from starving the blocking read that the caller is waiting on.
-	numPrefetchWorkers := maxConns - 1
-	sf.prefetchWorkers = numPrefetchWorkers
-	if numPrefetchWorkers > 0 {
-		for i := range numPrefetchWorkers {
-			sf.prefetchWg.Add(1)
-			go sf.prefetchWorker(i)
-		}
-	}
+	sf.prefetchWorkers = maxConns - 1
 
 	return sf
 }
@@ -318,6 +312,14 @@ func (sf *SegmentFetcher) QueuePrefetchRange(ctx context.Context, startSeg, endS
 	if startSeg > endSeg {
 		return
 	}
+	// Inspection-only readers never queue hints. Start the full worker set
+	// on first demand, including when playback reuses a probed reader.
+	sf.prefetchOnce.Do(func() {
+		for i := range sf.prefetchWorkers {
+			sf.prefetchWg.Add(1)
+			go sf.prefetchWorker(i)
+		}
+	})
 	session := prefetchSessionFromContext(ctx)
 	sf.prefetch.addRange(ctx, session, startSeg, endSeg, func(segIdx int) bool {
 		state := sf.cache.GetState(segIdx)
@@ -480,6 +482,7 @@ func (sf *SegmentFetcher) retryBackoff(attempt int) time.Duration {
 // guarded by a mutex rather than a channel that could be closed under a send.
 func (sf *SegmentFetcher) Close() {
 	sf.cancel()
+	sf.prefetchOnce.Do(func() {}) // fence worker startup before Wait
 	if sf.prefetch != nil {
 		sf.prefetch.close()
 	}

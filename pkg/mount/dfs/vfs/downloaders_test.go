@@ -13,6 +13,7 @@ import (
 	"github.com/Trifocals3537/tessarr/pkg/manager"
 	"github.com/Trifocals3537/tessarr/pkg/mount/dfs/vfs/ranges"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
+	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
 )
 
 const (
@@ -509,6 +510,45 @@ func TestNZBHeaderInspectionThenSequentialPlayback(t *testing.T) {
 	got := make([]byte, 2*testMiB)
 	if n, err := item.buf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, data[:len(got)]) {
 		t.Fatalf("data changed at the probe boundary: %d, %v", n, err)
+	}
+}
+
+func TestNZBOverlappingHeaderInspection(t *testing.T) {
+	const head = 16 * testKiB
+	item := newQuotaTestItem(t, newQuotaTestCache(t, t.TempDir(), 0), "entry/video.mkv", 128*testMiB)
+	item.entry = &storage.Entry{Protocol: config.ProtocolNZB}
+	dls := &Downloaders{ctx: t.Context(), item: item, chunkSize: 4 * testMiB, readAheadSize: testMiB}
+	dl := schedulerTestDownloader(dls, 0, 0, false)
+	dls.dls = []*downloader{dl}
+	defer dl.close()
+	close(dl.quit) // Return from run after each requested range is filled.
+
+	data := make([]byte, 2*head+dls.chunkSize)
+	var start, limit int64
+	var disabled bool
+	dls.openStream = func(ctx context.Context, offset, end int64) (manager.StreamReader, error) {
+		start, limit = offset, end
+		disabled = reader.ReadAheadDisabled(ctx)
+		return newDFSTestStream(data, offset), nil
+	}
+	for _, end := range []int64{head, 2 * head} {
+		if err := dls.ensureDownloaderLocked(ranges.Range{Size: end}, isProbeRead(0, end, item.info.Size)); err != nil {
+			t.Fatal(err)
+		}
+		n, err := dl.run()
+		if start != end-head || limit != end || n != head || err != nil {
+			t.Fatalf("header [0,%d) opened [%d,%d), wrote %d: %v", end, start, limit, n, err)
+		}
+	}
+	if !disabled {
+		t.Fatal("overlapping header allowed Usenet read-ahead")
+	}
+	// A genuine continuation on the same downloader must resume playback.
+	if err := dls.ensureDownloaderLocked(ranges.Range{Pos: 2 * head, Size: head}, false); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := dl.run(); err != nil || start != 2*head || limit != 0 || disabled || n != dls.chunkSize {
+		t.Fatalf("playback opened [%d,%d), disabled=%t, wrote %d: %v", start, limit, disabled, n, err)
 	}
 }
 

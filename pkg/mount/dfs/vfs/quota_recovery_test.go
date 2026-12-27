@@ -121,7 +121,7 @@ func TestSpaceReclaimedWhilePeriodicCleanupStillJoins(t *testing.T) {
 		return &quotaCleanupGateStream{dfsTestStream: newDFSTestStream(bytes.Repeat([]byte{1}, 7), off), ctx: ctx, started: started, release: release}, nil
 	}
 	idleDls.mu.Lock()
-	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 6, Size: 1}, 7, false); err != nil {
+	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 6, Size: 1}, false, false); err != nil {
 		t.Fatal(err)
 	}
 	dl := idleDls.dls[0]
@@ -234,7 +234,7 @@ func testFullQuotaReaderDuringPeriodicCleanup(t *testing.T, cancelRead bool) {
 		return &quotaCleanupGateStream{dfsTestStream: newDFSTestStream([]byte{1, 1, 2}, off), ctx: ctx, started: started, release: release}, nil
 	}
 	idleDls.mu.Lock()
-	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 2, Size: 1}, 3, false); err != nil {
+	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 2, Size: 1}, false, false); err != nil {
 		t.Fatal(err)
 	}
 	dl := idleDls.dls[0]

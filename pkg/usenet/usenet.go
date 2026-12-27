@@ -1048,7 +1048,7 @@ func (u *Usenet) streamInternal(ctx context.Context, nzoID, filename string, sta
 	if allowFailed {
 		ctx = reader.WithRecoveryProbe(ctx)
 	} else {
-		probe = ufsEntry.inspection(rangeStart, rangeEnd+1)
+		probe = ufsEntry.inspection(rangeStart, rangeEnd+1) || reader.ReadAheadDisabled(ctx)
 		if probe {
 			ctx = reader.WithoutReadAhead(ctx)
 		} else {

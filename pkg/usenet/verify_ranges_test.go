@@ -30,6 +30,7 @@ import (
 	"github.com/Trifocals3537/tessarr/internal/logger"
 	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
+	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
 	"github.com/puzpuzpuz/xsync/v4"
 )
 
@@ -280,6 +281,11 @@ func TestRangeNNTPReaderHelper(t *testing.T) {
 		}
 		if attempts(0) != 1 || attempts(1)+attempts(2)+attempts(3) != 0 {
 			t.Fatal("probe fetched unrequested articles")
+		}
+		// DFS skipped the cached first 16 KiB of a 32 KiB header probe.
+		// The remaining range is adjacent but still an inspection.
+		if err := u.Stream(reader.WithoutReadAhead(t.Context()), testNZBID, file.Name, head, 2*head-1, io.Discard); err != nil || entry.playback.Load() {
+			t.Fatalf("overlapping header promoted to playback: %v", err)
 		}
 		// An interleaved seek by a second viewer must not obscure the
 		// original viewer's adjacent range or trigger its own read-ahead.

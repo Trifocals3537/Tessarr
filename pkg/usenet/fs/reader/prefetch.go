@@ -20,6 +20,11 @@ func WithoutReadAhead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noReadAheadKey{}, true)
 }
 
+// ReadAheadDisabled reports an explicit inspection request from the caller.
+func ReadAheadDisabled(ctx context.Context) bool {
+	return ctx.Value(noReadAheadKey{}) != nil
+}
+
 // prefetchSession identifies one consumer of a shared StreamingReader. Each
 // HTTP/WebDAV stream receives its own session, so canceling or seeking one
 // consumer never discards another consumer's read-ahead hints.

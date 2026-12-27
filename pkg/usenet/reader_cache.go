@@ -110,8 +110,8 @@ func (u *Usenet) detachLocked(entry *fsEntry) {
 	u.fs.Delete(entry.key)
 }
 
-// Only the last consumer returns a reader to the idle list. Evict at release
-// time so a fast scanner cannot grow the cache between periodic sweeps.
+// Only the last consumer returns a reader to the idle list. Enforce the
+// limits on release so bursts of inspections stay within budget between sweeps.
 func (u *Usenet) releaseFS(key string) {
 	u.fsMu.Lock()
 	entry, ok := u.fs.Load(key)

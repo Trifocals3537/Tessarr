@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/internal/nntp/yenc"
 )
 
@@ -29,7 +30,6 @@ const (
 	ErrorTypeProtocol
 	ErrorTypeYencDecode
 	ErrorTypeNoAvailableConnection
-	ErrorTypeDestinationWrite
 )
 
 // Error represents an NNTP-specific error
@@ -109,9 +109,7 @@ func mergeArticleUnavailableReasons(previous, current ArticleUnavailableReason) 
 }
 
 func (e *Error) Error() string {
-	// Local filesystem errors can include the full cache path. Keep the
-	// underlying error for errors.Is/As without formatting it into logs.
-	if e.Err != nil && e.Type != ErrorTypeDestinationWrite {
+	if e.Err != nil {
 		return fmt.Sprintf("NNTP %s (code %d): %s - %v", e.Type.String(), e.Code, e.Message, e.Err)
 	}
 	return fmt.Sprintf("NNTP %s (code %d): %s", e.Type.String(), e.Code, e.Message)
@@ -179,8 +177,6 @@ func (et ErrorType) String() string {
 		return "PROTOCOL"
 	case ErrorTypeYencDecode:
 		return "YENC_DECODE"
-	case ErrorTypeDestinationWrite:
-		return "DESTINATION_WRITE"
 	default:
 		return "UNKNOWN"
 	}
@@ -219,15 +215,11 @@ func NewYencDecodeError(err error) *Error {
 	}
 }
 
-func NewDestinationWriteError(err error) *Error {
-	return &Error{Type: ErrorTypeDestinationWrite, Message: "article destination write failed", Err: err}
-}
-
 // A failed transfer can leave body bytes or the terminator unread. Never
 // return that connection to the pool, even when another provider succeeds.
 func (c *Connection) transferError(message string, err error) error {
 	_ = c.Close()
-	if IsDestinationWriteError(err) {
+	if customerror.IsDestinationWriteError(err) {
 		return err
 	}
 	if errors.Is(err, yenc.ErrInvalidPayload) {
@@ -298,11 +290,6 @@ func classifyNNTPError(code int, message string) *Error {
 	default:
 		return &Error{Type: ErrorTypeUnknown, Code: code, Message: message}
 	}
-}
-
-func IsDestinationWriteError(err error) bool {
-	var typed *Error
-	return errors.As(err, &typed) && typed.Type == ErrorTypeDestinationWrite
 }
 
 func IsArticleNotFoundError(err error) bool {

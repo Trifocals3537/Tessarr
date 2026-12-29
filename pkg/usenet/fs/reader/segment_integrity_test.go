@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	appConfig "github.com/Trifocals3537/tessarr/internal/config"
-	"github.com/Trifocals3537/tessarr/internal/nntp"
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/rs/zerolog"
 )
 
@@ -18,7 +18,7 @@ func TestDestinationFailureStopsRetriesButAllowsNextRead(t *testing.T) {
 	cfg.RecoveredArticle = func(_ context.Context, _ SegmentMeta, dst io.Writer) (bool, error) {
 		calls++
 		if calls == 1 {
-			return false, nntp.NewDestinationWriteError(io.ErrShortWrite)
+			return false, customerror.NewDestinationWriteError(io.ErrShortWrite)
 		}
 		_, err := io.WriteString(dst, "good")
 		return true, err

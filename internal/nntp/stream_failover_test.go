@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Trifocals3537/tessarr/internal/config"
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 )
 
 type failedDestination struct{ err error }
@@ -78,7 +79,7 @@ func TestStreamBodyFailover(t *testing.T) {
 			}
 			switch {
 			case tc.writer != nil:
-				if !errors.Is(err, tc.wantErr) || !IsDestinationWriteError(err) || IsRetryableError(err) || IsArticleNotFoundError(err) {
+				if !errors.Is(err, tc.wantErr) || !customerror.IsDestinationWriteError(err) || IsRetryableError(err) || IsArticleNotFoundError(err) {
 					t.Fatalf("destination failure changed: %v", err)
 				}
 			case tc.badBackup:

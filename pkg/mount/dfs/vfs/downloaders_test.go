@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Trifocals3537/tessarr/internal/config"
 	"github.com/Trifocals3537/tessarr/internal/customerror"
+	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/Trifocals3537/tessarr/pkg/manager"
 	"github.com/Trifocals3537/tessarr/pkg/mount/dfs/vfs/ranges"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
@@ -471,6 +473,156 @@ func (s *dfsTestStream) Close() error {
 	return nil
 }
 
+func newReadFailureItem(t *testing.T, size, limit int64) *CacheItem {
+	t.Helper()
+	c := newQuotaTestCache(t, t.TempDir(), limit)
+	item := newQuotaTestItem(t, c, "entry/video.mkv", size)
+	item.downloaders = NewDownloaders(t.Context(), nil, item, c.config)
+	t.Cleanup(func() { _ = item.Close() })
+	return item
+}
+
+func TestDFSCooldownPreservesCachedBytesAndDefersOnlyMisses(t *testing.T) {
+	const data = "goodmore"
+	item := newReadFailureItem(t, int64(len(data)), 0)
+	if _, _, err := item.WriteAtNoOverwrite([]byte(data[:4]), 0); err != nil {
+		t.Fatal(err)
+	}
+	dls := item.downloaders
+	missing := &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, ArticleReason: nntp.ArticleAbsent}
+	var opens atomic.Int32
+	dls.openStream = func(_ context.Context, offset, end int64) (manager.StreamReader, error) {
+		if opens.Add(1) == 1 {
+			return nil, missing
+		}
+		return newDFSTestStream([]byte(data), offset), nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	buf := make([]byte, 4)
+	if n, err := item.ReadAtContext(ctx, buf[:1], 4); n != 0 || !errors.Is(err, missing) || !dls.circuitOpen.Load() {
+		t.Fatalf("original failure lost: n=%d err=%v", n, err)
+	}
+	if n, err := item.ReadAtContext(ctx, buf, 0); err != nil || n != 4 || string(buf) != data[:4] {
+		t.Errorf("cached read during cooldown: n=%d data=%q err=%v", n, buf, err)
+	}
+	if err := dls.DownloadWithPriority(ctx, ranges.Range{Pos: 0, Size: 4}, false); err != nil {
+		t.Errorf("speculative read-ahead blocked a cache hit: %v", err)
+	}
+	n, err := item.ReadAtContext(ctx, buf[:2], 6)
+	if d := manager.DiagnoseStreamFailure(err); n != 0 || errors.Is(err, missing) || d.Class != "local_cooldown" || !d.Retryable || d.ArticleReason != "" {
+		t.Errorf("unattempted range inherited provider evidence: n=%d err=%v diagnostic=%+v", n, err, d)
+	}
+	if opens.Load() != 1 || item.cache.circuitBreakers.Load() != 1 {
+		t.Fatalf("cooldown opened another source or lost its breaker: opens=%d", opens.Load())
+	}
+	dls.mu.Lock()
+	dls.circuitUntil = time.Now().Add(-time.Second)
+	dls.mu.Unlock()
+	if n, err := item.ReadAtContext(ctx, buf, 4); n != 4 || err != nil || string(buf) != data[4:] ||
+		opens.Load() != 2 || item.cache.circuitBreakers.Load() != 0 {
+		t.Fatalf("read after expiry: n=%d data=%q err=%v opens=%d", n, buf, err, opens.Load())
+	}
+}
+
+func TestDFSFailureOnlyReportsTheAttemptedRange(t *testing.T) {
+	item := newReadFailureItem(t, 8, 0)
+	dls := item.downloaders
+	missing := &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430}
+	dls.openStream = func(context.Context, int64, int64) (manager.StreamReader, error) {
+		return nil, missing
+	}
+	// Queue both readers before the worker can complete the first request.
+	first, second := make(chan error, 1), make(chan error, 1)
+	start := func() error {
+		dls.mu.Lock()
+		defer dls.mu.Unlock()
+		for i, ch := range []chan error{first, second} {
+			if err := dls.appendWaiterLocked(waiter{r: ranges.Range{Pos: int64(i * 4), Size: 4}, errChan: ch}); err != nil {
+				return err
+			}
+		}
+		return dls.ensureDownloaderLocked(ranges.Range{Pos: 0, Size: 4}, true)
+	}
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for i, ch := range []chan error{first, second} {
+		select {
+		case err := <-ch:
+			if (i == 0 && !errors.Is(err, missing)) || (i == 1 && !manager.IsDeferredReadFailure(err)) {
+				t.Errorf("reader %d: %v", i, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("reader %d still blocked", i)
+		}
+	}
+	dls.mu.Lock()
+	defer dls.mu.Unlock()
+	if dls.waiterCount.Load() != 0 || item.cache.pendingReads.Load() != 0 {
+		t.Fatal("failed readers were left queued")
+	}
+}
+
+func TestDFSRespectsTerminalSessionFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"article destination", customerror.NewDestinationWriteError(io.ErrShortWrite)},
+		{"provider cooldown", manager.NewStreamFileCircuitOpenError(time.Minute)},
+		{"article cooldown", customerror.NewDeferredArticleNotFoundError(&nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430})},
+		{"exhausted timeout", &manager.StreamSessionExhaustedError{Err: context.DeadlineExceeded, Attempts: 3}},
+		{"exhausted read", &manager.StreamSessionExhaustedError{Err: io.ErrUnexpectedEOF, Attempts: 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := newReadFailureItem(t, 4, 0)
+			var opens atomic.Int32
+			item.downloaders.openStream = func(_ context.Context, offset, end int64) (manager.StreamReader, error) {
+				if opens.Add(1) == 1 {
+					return nil, tc.err
+				}
+				return newDFSTestStream([]byte("good"), offset), nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			buf := make([]byte, 4)
+			if n, err := item.ReadAtContext(ctx, buf, 0); n != 0 || !errors.Is(err, tc.err) || opens.Load() != 1 {
+				t.Fatalf("one read consumed multiple sessions: n=%d err=%v opens=%d", n, err, opens.Load())
+			}
+			if n, err := item.ReadAtContext(ctx, buf, 0); n != 4 || err != nil || string(buf) != "good" || opens.Load() != 2 {
+				t.Fatalf("independent retry: n=%d data=%q err=%v opens=%d", n, buf, err, opens.Load())
+			}
+		})
+	}
+}
+
+func TestDFSQuotaDenialIsLocalAndAllowsNextRead(t *testing.T) {
+	item := newReadFailureItem(t, 4, 4)
+	if !item.cache.quota.tryReserve(1) {
+		t.Fatal("could not reserve cache space")
+	}
+	var opens atomic.Int32
+	item.downloaders.openStream = func(_ context.Context, offset, end int64) (manager.StreamReader, error) {
+		opens.Add(1)
+		return newDFSTestStream([]byte("good"), offset), nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	buf := make([]byte, 4)
+	n, err := item.ReadAtContext(ctx, buf, 0)
+	if d := manager.DiagnoseStreamFailure(err); n != 0 || !errors.Is(err, ErrCacheDiskLimit) || d.Class != "local_write" ||
+		opens.Load() != 1 || item.downloaders.circuitOpen.Load() {
+		t.Errorf("quota denial: n=%d err=%v diagnostic=%+v opens=%d", n, err, d, opens.Load())
+	}
+	item.cache.quota.cancel(1)
+	if n, err := item.ReadAtContext(ctx, buf, 0); n != 4 || err != nil || string(buf) != "good" || opens.Load() != 2 {
+		t.Fatalf("read after quota recovery: n=%d data=%q err=%v opens=%d", n, buf, err, opens.Load())
+	}
+}
+
 func TestNZBHeaderInspectionThenSequentialPlayback(t *testing.T) {
 	const head = 16 * testKiB
 	data := bytes.Repeat([]byte("ABCDEFGH"), 1<<19)
@@ -480,7 +632,7 @@ func TestNZBHeaderInspectionThenSequentialPlayback(t *testing.T) {
 	dls := &Downloaders{ctx: t.Context(), item: item, chunkSize: testMiB, readAheadSize: testMiB}
 	dl := schedulerTestDownloader(dls, 0, 0, false)
 	dls.dls = []*downloader{dl}
-	defer dl.close()
+	defer dl.closeStream()
 	var ends []int64
 	dls.openStream = func(_ context.Context, offset, end int64) (manager.StreamReader, error) {
 		ends = append(ends, end)
@@ -520,7 +672,7 @@ func TestNZBOverlappingHeaderInspection(t *testing.T) {
 	dls := &Downloaders{ctx: t.Context(), item: item, chunkSize: 4 * testMiB, readAheadSize: testMiB}
 	dl := schedulerTestDownloader(dls, 0, 0, false)
 	dls.dls = []*downloader{dl}
-	defer dl.close()
+	defer dl.closeStream()
 	close(dl.quit) // Return from run after each requested range is filled.
 
 	data := make([]byte, 2*head+dls.chunkSize)
@@ -581,7 +733,7 @@ func TestDownloaderReusesPersistentStreamAcrossChunks(t *testing.T) {
 	if n, err := item.buf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, data) {
 		t.Fatalf("cached data = %d, %q, %v", n, got, err)
 	}
-	dl.close()
+	dl.closeStream()
 	if !opened[0].closed {
 		t.Fatal("persistent stream was not closed with downloader")
 	}
@@ -600,7 +752,7 @@ func TestDownloaderRepositionsPersistentStreamForDisjointRange(t *testing.T) {
 		return newDFSTestStream(data, offset), nil
 	}
 	dl := schedulerTestDownloader(dls, 4, int64(len(data)), true)
-	defer dl.close()
+	defer dl.closeStream()
 
 	if _, err := dl.streamChunk(4, 8, false); err != nil {
 		t.Fatal(err)
@@ -623,7 +775,7 @@ func TestDownloaderRejectsTruncatedPersistentStream(t *testing.T) {
 		return newDFSTestStream([]byte("ab"), offset), nil
 	}
 	dl := schedulerTestDownloader(dls, 0, 4, false)
-	defer dl.close()
+	defer dl.closeStream()
 
 	written, err := dl.streamChunk(0, 4, false)
 	if written != 2 || !errors.Is(err, io.ErrUnexpectedEOF) {

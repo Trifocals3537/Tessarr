@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	nntpyenc "github.com/Trifocals3537/tessarr/internal/nntp/yenc"
 	"github.com/Trifocals3537/tessarr/internal/utils"
 	"github.com/rs/zerolog"
@@ -103,7 +104,7 @@ func (c *Connection) copyBodyWithIdleDeadline(dst io.Writer, src io.Reader, idle
 			if ew != nil {
 				// A destination can itself return a timeout or closed pipe.
 				// Preserve its origin before applying any network retry policy.
-				return total, NewDestinationWriteError(ew)
+				return total, customerror.NewDestinationWriteError(ew)
 			}
 		}
 		if er != nil {

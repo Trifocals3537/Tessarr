@@ -15,7 +15,7 @@ import (
 
 	"github.com/Trifocals3537/tessarr/internal/cdntraffic"
 	"github.com/Trifocals3537/tessarr/internal/config"
-	"github.com/Trifocals3537/tessarr/internal/nntp"
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/internal/retry"
 	"github.com/Trifocals3537/tessarr/internal/utils"
 	debridTypes "github.com/Trifocals3537/tessarr/pkg/debrid/types"
@@ -148,7 +148,7 @@ type StreamReadyFunc func(*StreamMetadata) error
 
 // isConnectionError checks if the error is related to connection issues
 func isConnectionError(err error) bool {
-	if err == nil || nntp.IsDestinationWriteError(err) {
+	if err == nil || customerror.IsDestinationWriteError(err) {
 		return false
 	}
 
@@ -293,10 +293,7 @@ func (m *Manager) streamHTTP(ctx context.Context, torrent *storage.Entry, filena
 			}
 			if !circuitAllowed {
 				m.streamFileCircuitDefers.Add(1)
-				failures = append(failures, fmt.Errorf("provider %s: %w", provider, StreamError{
-					Err:       streamFileCircuitOpenError{retryAfter: retryAfter},
-					Retryable: true,
-				}))
+				failures = append(failures, fmt.Errorf("provider %s: %w", provider, NewStreamFileCircuitOpenError(retryAfter)))
 			}
 		}
 		if !allowed {

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"io"
 
-	"github.com/Trifocals3537/tessarr/internal/nntp"
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
 	"github.com/Trifocals3537/tessarr/pkg/usenet/recovery"
@@ -32,10 +32,10 @@ func (u *Usenet) recoveredArticle(file *storage.NZBFile) func(context.Context, r
 			}
 			written, err := w.Write(buffer[:n])
 			if err != nil {
-				return false, nntp.NewDestinationWriteError(err)
+				return false, customerror.NewDestinationWriteError(err)
 			}
 			if written != n {
-				return false, nntp.NewDestinationWriteError(io.ErrShortWrite)
+				return false, customerror.NewDestinationWriteError(io.ErrShortWrite)
 			}
 			off += want
 			remaining -= want

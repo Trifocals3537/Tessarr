@@ -121,7 +121,7 @@ func TestLocalWriteFailurePreservesHealthAndRedactsCause(t *testing.T) {
 		t.Fatalf("bad article evidence: %+v, %v", before, err)
 	}
 	logs.Reset()
-	writeErr := nntp.NewDestinationWriteError(fmt.Errorf("sensitive-cache-path: %w", io.ErrUnexpectedEOF))
+	writeErr := customerror.NewDestinationWriteError(fmt.Errorf("sensitive-cache-path: %w", io.ErrUnexpectedEOF))
 	wrapped := fmt.Errorf("stream: %w", writeErr)
 	if strings.Contains(wrapped.Error(), "sensitive-cache-path") || !errors.Is(wrapped, io.ErrUnexpectedEOF) {
 		t.Fatalf("write error did not preserve a private cause: %v", wrapped)
@@ -253,7 +253,7 @@ func TestLocalReadDeferralsDoNotInvalidateDurableProbeProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	linkCooldown := link.NewLinkError(errors.New("deferred"), link.CategoryThrottled, link.CodeLinkRefreshCooldown)
-	circuitCooldown := StreamError{Err: streamFileCircuitOpenError{}, Retryable: true}
+	circuitCooldown := NewStreamFileCircuitOpenError(0)
 	for _, failure := range []error{linkCooldown, circuitCooldown, errors.Join(linkCooldown, circuitCooldown)} {
 		class, retryable := classifyTerminalReadFailure(failure)
 		if class != "local_cooldown" || !retryable {

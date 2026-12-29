@@ -38,7 +38,7 @@ func TestPartialCacheWritePersistsPublishedRangesAndRetriesExactly(t *testing.T)
 		return newDFSTestStream(want, 0), nil
 	}
 	dl := schedulerTestDownloader(dls, 0, 4, false)
-	defer dl.close()
+	defer dl.closeStream()
 	if n, err := dl.streamChunk(0, 4, false); n != 0 || !errors.Is(err, ErrCacheDiskLimit) {
 		t.Fatalf("partial copy acknowledged failed input: n=%d err=%v", n, err)
 	}

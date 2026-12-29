@@ -13,6 +13,7 @@ import (
 	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/Trifocals3537/tessarr/pkg/manager"
+	"github.com/Trifocals3537/tessarr/pkg/manager/link"
 	"github.com/Trifocals3537/tessarr/pkg/mount/dfs/vfs/ranges"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
@@ -572,6 +573,8 @@ func TestDFSRespectsTerminalSessionFailure(t *testing.T) {
 		err  error
 	}{
 		{"article destination", customerror.NewDestinationWriteError(io.ErrShortWrite)},
+		{"missing file", link.ErrorCodeToLinkError("file_not_available")},
+		{"invalid map", storage.ErrInvalidNZBMap},
 		{"provider cooldown", manager.NewStreamFileCircuitOpenError(time.Minute)},
 		{"article cooldown", customerror.NewDeferredArticleNotFoundError(&nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430})},
 		{"exhausted timeout", &manager.StreamSessionExhaustedError{Err: context.DeadlineExceeded, Attempts: 3}},
@@ -596,6 +599,23 @@ func TestDFSRespectsTerminalSessionFailure(t *testing.T) {
 				t.Fatalf("independent retry: n=%d data=%q err=%v opens=%d", n, buf, err, opens.Load())
 			}
 		})
+	}
+}
+
+func TestDFSTransientOpenFailureStillRecovers(t *testing.T) {
+	item := newReadFailureItem(t, 4, 0)
+	var opens atomic.Int32
+	item.downloaders.openStream = func(_ context.Context, offset, end int64) (manager.StreamReader, error) {
+		if opens.Add(1) == 1 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return newDFSTestStream([]byte("good"), offset), nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	buf := make([]byte, 4)
+	if n, err := item.ReadAtContext(ctx, buf, 0); n != 4 || err != nil || string(buf) != "good" || opens.Load() != 2 {
+		t.Fatalf("transient recovery: n=%d data=%q err=%v opens=%d", n, buf, err, opens.Load())
 	}
 }
 

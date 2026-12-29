@@ -694,10 +694,11 @@ func (dls *Downloaders) finishAttemptLocked(n int64, err error) error {
 		dls.openCircuitLocked()
 		return err
 	}
-	// The stream already spent its retry budget. A later independent read
-	// can try again without multiplying the attempts of the current one.
+	// Replacing the worker would bypass a terminal decision from the stream
+	// (for example, an unavailable file or an invalid stored segment map).
+	// A later independent read can still try again.
 	var exhausted *manager.StreamSessionExhaustedError
-	if errors.As(err, &exhausted) {
+	if errors.As(err, &exhausted) || !customerror.IsRetriableError(err) {
 		return err
 	}
 	return nil

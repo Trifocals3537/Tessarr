@@ -141,6 +141,11 @@ func missingArticle() error {
 func TestRecoveryMatchesIndentedNZBSource(t *testing.T) {
 	h := newFixtureHost(t)
 	const id = "fileA.bin-0@fixture.invalid"
+	conflict := bytes.Replace(h.target.Source, []byte(id+"</segment>"),
+		[]byte(id+`</segment><segment number="1" bytes="1">`+id+"</segment>"), 1)
+	if err := ValidateSource(conflict, h.target.File); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("accepted conflicting source records: %v", err)
+	}
 	h.target.Source = bytes.Replace(h.target.Source, []byte(id), []byte("\n  "+id+"\n"), 1)
 	if err := ValidateSource(h.target.Source, h.target.File); err != nil {
 		t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/sourcegraph/conc/iter"
+	"golang.org/x/net/html/charset"
 )
 
 var ErrMoreRarDataNeeded = fmt.Errorf("rar: need more data")
@@ -98,28 +100,47 @@ var (
 )
 
 // ParseSource keeps import and recovery on the same article identities.
-// nzbparser merges equal subjects and sorts by segment number, but its IDs
-// include any XML indentation. Only collapse repeats that agree on number,
-// trimmed ID and encoded byte count. Leave conflicts for geometry validation.
+// nzbparser.Parse discards repeated IDs before callers can check for
+// conflicting sizes or positions. Decode into the same file types, then
+// merge equal subjects and collapse only identical segment records.
 func ParseSource(content []byte) (*nzbparser.Nzb, error) {
-	raw, err := nzbparser.Parse(bytes.NewReader(content))
-	if err != nil {
-		return nil, err
+	var doc struct {
+		XMLName xml.Name `xml:"nzb"`
+		Comment string   `xml:",comment"`
+		Meta    []struct {
+			Key   string `xml:"type,attr"`
+			Value string `xml:",innerxml"`
+		} `xml:"head>meta"`
+		Files nzbparser.NzbFiles `xml:"file"`
 	}
-	compacted := false
-	for i := range raw.Files {
-		segments := raw.Files[i].Segments
-		for j := range segments {
-			segments[j].Id = strings.Trim(segments[j].Id, " \t\r\n")
+	decoder := xml.NewDecoder(bytes.NewReader(content))
+	decoder.CharsetReader = charset.NewReaderLabel
+	decoder.Strict = false // Match nzbparser's handling of legacy entities.
+	if err := decoder.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("unable to parse NZB file: %w", err)
+	}
+	raw := &nzbparser.Nzb{Comment: doc.Comment, Meta: make(map[string]string, len(doc.Meta))}
+	for _, meta := range doc.Meta {
+		raw.Meta[meta.Key] = meta.Value
+	}
+	bySubject := make(map[string]int, len(doc.Files))
+	for _, file := range doc.Files {
+		if i, ok := bySubject[file.Subject]; ok {
+			raw.Files[i].Segments = append(raw.Files[i].Segments, file.Segments...)
+			continue
 		}
-		raw.Files[i].Segments = slices.Compact(segments)
-		if len(raw.Files[i].Segments) != len(segments) {
-			compacted = true
+		bySubject[file.Subject] = len(raw.Files)
+		raw.Files = append(raw.Files, file)
+	}
+	for i, file := range raw.Files {
+		for j := range file.Segments {
+			file.Segments[j].Id = strings.Trim(file.Segments[j].Id, " \t\r\n")
 		}
+		sort.Sort(file.Segments)
+		raw.Files[i].Segments = slices.Compact(file.Segments)
 	}
-	if compacted {
-		nzbparser.ScanNzbFile(raw)
-	}
+	nzbparser.ScanNzbFile(raw)
+	sort.Sort(raw.Files)
 	return raw, nil
 }
 

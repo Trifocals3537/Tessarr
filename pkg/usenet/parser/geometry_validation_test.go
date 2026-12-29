@@ -2,11 +2,31 @@ package parser
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/Tensai75/nzbparser"
 )
+
+func TestParseSourcePreservesNZBMetadataAndOrdering(t *testing.T) {
+	const source = `<?xml version="1.0" encoding="ISO-8859-1"?>
+	<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><!--fixture-->
+	<head><meta type="title">Caf` + "\xe9" + `</meta><meta type="password">a&amp;b</meta></head>
+	<file poster="x" date="2" subject="[2/2] &quot;b.mkv&quot; yEnc (1/2)">
+	<groups><group>alt.test</group></groups><segments><segment bytes="3" number="2">b2</segment></segments></file>
+	<file subject="[1/2] &quot;a.mkv&quot; yEnc (1/1)"><segments><segment bytes="2" number="1">a</segment></segments></file>
+	<file subject="[2/2] &quot;b.mkv&quot; yEnc (1/2)"><segments><segment bytes="4" number="1">b1</segment></segments></file>
+	</nzb>`
+	want, err := nzbparser.ParseString(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseSource([]byte(source))
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("valid input changed: got %+v, err %v, want %+v", got, err, want)
+	}
+}
 
 func TestMergedNZBArticleIdentity(t *testing.T) {
 	// Equal subjects are combined by the XML parser. XML indentation must
@@ -25,7 +45,9 @@ func TestMergedNZBArticleIdentity(t *testing.T) {
 		{"indented", 1100, 1, "\n  " + id + "\r\n", ""},
 		{"conflicting article", 1100, 1, "second@fixture.invalid", "duplicate segment number 1"},
 		{"conflicting size", 1200, 1, " " + id, "duplicate segment number 1"},
+		{"conflicting size without indentation", 1200, 1, id, "duplicate segment number 1"},
 		{"reused article", 1100, 2, id + " ", "duplicate message ID for segment 2"},
+		{"reused article without indentation", 1100, 2, id, "duplicate message ID for segment 2"},
 		{"gap", 1100, 3, "third@fixture.invalid", "expected segment 2, found 3"},
 		{"blank", 1100, 2, "\n  ", "empty message ID for segment 2"},
 	} {

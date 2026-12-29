@@ -138,6 +138,22 @@ func missingArticle() error {
 	return &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Message: "synthetic article absent on every provider"}
 }
 
+func TestRecoveryMatchesIndentedNZBSource(t *testing.T) {
+	h := newFixtureHost(t)
+	const id = "fileA.bin-0@fixture.invalid"
+	h.target.Source = bytes.Replace(h.target.Source, []byte(id), []byte("\n  "+id+"\n"), 1)
+	if err := ValidateSource(h.target.Source, h.target.File); err != nil {
+		t.Fatal(err)
+	}
+	h.fail[id] = missingArticle()
+	if err := Run(t.Context(), h.target, h, newTestStore(t), 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.published != 1 {
+		t.Fatal("expected a verified repair")
+	}
+}
+
 func TestRecoverReferenceFileAndReadAfterRestart(t *testing.T) {
 	h := newFixtureHost(t)
 	h.fail["fileA.bin-0@fixture.invalid"] = missingArticle()

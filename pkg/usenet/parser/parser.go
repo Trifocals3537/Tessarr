@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -96,6 +97,32 @@ var (
 	regularExtPattern    = regexp.MustCompile(`\.[^ "\.]*$`)
 )
 
+// ParseSource keeps import and recovery on the same article identities.
+// nzbparser merges equal subjects and sorts by segment number, but its IDs
+// include any XML indentation. Only collapse repeats that agree on number,
+// trimmed ID and encoded byte count. Leave conflicts for geometry validation.
+func ParseSource(content []byte) (*nzbparser.Nzb, error) {
+	raw, err := nzbparser.Parse(bytes.NewReader(content))
+	if err != nil {
+		return nil, err
+	}
+	compacted := false
+	for i := range raw.Files {
+		segments := raw.Files[i].Segments
+		for j := range segments {
+			segments[j].Id = strings.Trim(segments[j].Id, " \t\r\n")
+		}
+		raw.Files[i].Segments = slices.Compact(segments)
+		if len(raw.Files[i].Segments) != len(segments) {
+			compacted = true
+		}
+	}
+	if compacted {
+		nzbparser.ScanNzbFile(raw)
+	}
+	return raw, nil
+}
+
 func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) (nzb *storage.NZB, groups map[string]*FileGroup, err error) {
 	// Recover from panics to prevent crashes
 	defer func() {
@@ -105,8 +132,7 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 		}
 	}()
 
-	// Parse raw XML
-	raw, err := nzbparser.Parse(bytes.NewReader(content))
+	raw, err := ParseSource(content)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse NZB content: %w", NewInvalidNZBError(err))
 	}

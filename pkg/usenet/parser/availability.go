@@ -32,7 +32,9 @@ func (f *articleProbeFailures) add(err error) {
 	}
 	f.count++
 	f.kinds |= rejectionMask(err)
-	if !nntp.IsArticleNotFoundError(err) {
+	// A corrupt copy can trigger provider failover without proving that
+	// the release is absent from all providers.
+	if nntp.ArticleUnavailableReasonOf(err) != nntp.ArticleAbsent {
 		f.allArticlesMissing = false
 	}
 }

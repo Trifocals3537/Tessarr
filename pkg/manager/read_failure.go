@@ -29,6 +29,8 @@ func classifyTerminalReadFailure(err error) (class string, retryable bool) {
 		return "none", false
 	case errors.Is(err, context.Canceled):
 		return "canceled", false
+	case nntp.IsDestinationWriteError(err):
+		return "local_write", false
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout", true
 	case errors.Is(err, storage.ErrInvalidNZBMap):
@@ -201,7 +203,8 @@ func (m *Manager) RecordTerminalReadFailure(entry *storage.Entry, filename strin
 
 	persisted := false
 	queued := false
-	observed := !isDeferredReadFailure(err)
+	// A failed local write says nothing about the health of the content.
+	observed := !isDeferredReadFailure(err) && class != "local_write"
 	upstreamObserved := observed && class != "invalid_nzb_map"
 	healthName := entry.Name
 	// A local cooldown has not attempted the range upstream. Recording it as

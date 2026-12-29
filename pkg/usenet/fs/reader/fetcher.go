@@ -280,7 +280,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 	if err != nil {
 		sf.stats.DownloadErrors.Add(1)
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || nntp.IsDestinationWriteError(err) {
 			sf.cache.ReleaseFetching(segIdx)
 			return err
 		}
@@ -454,8 +454,9 @@ func (sf *SegmentFetcher) fetchWithRetry(ctx context.Context, segIdx int) error 
 		}
 		lastErr = err
 
-		// Don't retry permanent errors or cancellations.
-		if nntp.IsArticleNotFoundError(err) || ctx.Err() != nil || sf.ctx.Err() != nil {
+		// A fresh read can retry after a local write problem is resolved.
+		// Refetching the same article immediately cannot repair the destination.
+		if nntp.IsArticleNotFoundError(err) || nntp.IsDestinationWriteError(err) || ctx.Err() != nil || sf.ctx.Err() != nil {
 			return err
 		}
 	}

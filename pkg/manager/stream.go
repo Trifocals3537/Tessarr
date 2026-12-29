@@ -15,6 +15,7 @@ import (
 
 	"github.com/Trifocals3537/tessarr/internal/cdntraffic"
 	"github.com/Trifocals3537/tessarr/internal/config"
+	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/Trifocals3537/tessarr/internal/retry"
 	"github.com/Trifocals3537/tessarr/internal/utils"
 	debridTypes "github.com/Trifocals3537/tessarr/pkg/debrid/types"
@@ -147,7 +148,7 @@ type StreamReadyFunc func(*StreamMetadata) error
 
 // isConnectionError checks if the error is related to connection issues
 func isConnectionError(err error) bool {
-	if err == nil {
+	if err == nil || nntp.IsDestinationWriteError(err) {
 		return false
 	}
 

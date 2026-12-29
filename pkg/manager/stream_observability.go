@@ -124,6 +124,8 @@ func DiagnoseStreamFailure(err error) StreamFailureDiagnostic {
 	switch {
 	case errors.Is(err, context.Canceled):
 		diagnostic.Class = "canceled"
+	case nntp.IsDestinationWriteError(err):
+		diagnostic.Class, diagnostic.Retryable = classifyTerminalReadFailure(err)
 	case errors.Is(err, context.DeadlineExceeded):
 		diagnostic.Class = "timeout"
 	case isDeferredReadFailure(err), errors.Is(err, storage.ErrInvalidNZBMap), nntp.IsArticleNotFoundError(err):

@@ -106,9 +106,30 @@ func TestArticleFallbackRejectsWrongIdentity(t *testing.T) {
 }
 
 func TestArticleFallbackRetainsCRCValidation(t *testing.T) {
-	c := articleFallbackConnection(t, "220 0 <part@fixture.invalid> article follows", "<part@fixture.invalid>", func(body string) string { return strings.Replace(body, "kkkk", "kkkl", 1) })
-	if _, err := c.GetDecodedBody("part@fixture.invalid"); err == nil {
-		t.Fatal("corrupt fallback article accepted")
+	const id = "<part@fixture.invalid>"
+	for _, size := range []int{-1, 0, 2, 4, 512} {
+		t.Run(fmt.Sprintf("snippet_%d", size), func(t *testing.T) {
+			c := articleFallbackConnection(t, "220 0 "+id+" article follows", id, func(body string) string {
+				return strings.Replace(body, "kkkk", "kkkl", 1)
+			})
+			var err error
+			if size < 0 {
+				var data []byte
+				data, err = c.GetDecodedBody(id)
+				if data != nil {
+					t.Fatal("corrupt archive bytes returned")
+				}
+			} else {
+				var meta *YencMetadata
+				meta, err = c.GetHeaderPrefix(id, size)
+				if meta != nil {
+					t.Fatal("corrupt metadata returned")
+				}
+			}
+			if ArticleUnavailableReasonOf(err) != ArticleInvalidPayload || !c.IsClosed() {
+				t.Fatalf("checksum failure = %v, closed = %t", err, c.IsClosed())
+			}
+		})
 	}
 }
 

@@ -97,11 +97,13 @@ func (c *Connection) copyBodyWithIdleDeadline(dst io.Writer, src io.Reader, idle
 			}
 			nw, ew := dst.Write(buf[:nr])
 			total += int64(nw)
-			if ew != nil {
-				return total, ew
+			if ew == nil && nw != nr {
+				ew = io.ErrShortWrite
 			}
-			if nw != nr {
-				return total, io.ErrShortWrite
+			if ew != nil {
+				// A destination can itself return a timeout or closed pipe.
+				// Preserve its origin before applying any network retry policy.
+				return total, NewDestinationWriteError(ew)
 			}
 		}
 		if er != nil {
@@ -447,9 +449,8 @@ func (c *Connection) GetHeader(messageID string, maxSnippet int) (*YencMetadata,
 	// Read snippet to trigger header parsing and capture metadata.
 	snippet := make([]byte, maxSnippet)
 	n, err := io.ReadFull(dec, snippet)
-	if err != nil && err != io.EOF && !errors.Is(err, io.ErrUnexpectedEOF) {
-		_ = c.conn.Close()
-		return nil, classifyTransferError("failed to read snippet", err)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, c.transferError("failed to read snippet", err)
 	}
 	// Truncate snippet to actual read size
 	snippet = snippet[:n]
@@ -503,17 +504,15 @@ func (c *Connection) GetHeaderPrefix(messageID string, maxSnippet int) (*YencMet
 	if maxSnippet > 0 {
 		snippet = make([]byte, maxSnippet)
 		n, readErr := io.ReadFull(dec, snippet)
-		if readErr != nil && readErr != io.EOF && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			_ = c.conn.Close()
-			return nil, classifyTransferError("failed to read snippet", readErr)
+		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+			return nil, c.transferError("failed to read snippet", readErr)
 		}
 		snippet = snippet[:n]
 	}
 
 	drained, err := c.copyBodyWithIdleDeadline(io.Discard, dec, timeouts.StreamBodyTimeout)
 	if err != nil {
-		_ = c.conn.Close()
-		return nil, classifyTransferError("failed to drain article body", err)
+		return nil, c.transferError("failed to drain article body", err)
 	}
 
 	meta := metadataFromDecoder(dec, snippet)
@@ -534,7 +533,7 @@ func (c *Connection) GetBody(messageID string) ([]byte, error) {
 
 	body, err := c.readDotBytes()
 	if err != nil {
-		return nil, classifyTransferError("failed to read body", err)
+		return nil, c.transferError("failed to read body", err)
 	}
 	return body, nil
 }
@@ -564,7 +563,7 @@ func (c *Connection) GetDecodedBodyWithMetadata(messageID string) ([]byte, *Yenc
 	_, err := c.copyBodyWithIdleDeadline(output, dec, timeouts.StreamBodyTimeout)
 
 	if err != nil {
-		return nil, nil, classifyTransferError("streaming yenc decode failed", err)
+		return nil, nil, c.transferError("streaming yenc decode failed", err)
 	}
 	decoded := output.Bytes()
 
@@ -591,7 +590,7 @@ func (c *Connection) StreamBodyWithMetadata(messageID string, w io.Writer) (int6
 	defer nntpyenc.ReleaseDecoder(dec)
 	n, err := c.copyBodyWithIdleDeadline(w, dec, timeouts.StreamBodyTimeout)
 	if err != nil {
-		return n, nil, classifyTransferError("streaming yenc decode failed", err)
+		return n, nil, c.transferError("streaming yenc decode failed", err)
 	}
 	meta := metadataFromDecoder(dec, nil)
 	meta.DecodedSize = n

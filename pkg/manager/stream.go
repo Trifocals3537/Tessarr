@@ -27,6 +27,8 @@ const (
 	streamBufferSize = 256 * 1024
 )
 
+var errProviderProbeInProgress = errors.New("provider recovery probe already in progress")
+
 // streamBufPool provides reusable buffers for streaming to reduce GC pressure.
 // Each buffer is 256KB - prevents per-request allocations.
 var streamBufPool = sync.Pool{
@@ -304,7 +306,7 @@ func (m *Manager) streamHTTP(ctx context.Context, torrent *storage.Entry, filena
 			probe, allowed := m.streamProviderWeather.beginAttempt(candidate.provider)
 			if !allowed {
 				failures = append(failures, fmt.Errorf("provider %s: %w", candidate.provider, StreamError{
-					Err:       errors.New("provider recovery probe already in progress"),
+					Err:       errProviderProbeInProgress,
 					Retryable: true,
 				}))
 				continue

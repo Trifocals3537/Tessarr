@@ -143,6 +143,9 @@ func allReadFailureCauses(err error, matches func(error) bool) bool {
 // without observing a new source failure.
 func IsDeferredReadFailure(err error) bool {
 	return allReadFailureCauses(err, func(cause error) bool {
+		if cause == errProviderProbeInProgress {
+			return true
+		}
 		switch e := cause.(type) {
 		case streamFileCircuitOpenError, *streamFileCircuitOpenError, *customerror.DeferredArticleFailure:
 			return true

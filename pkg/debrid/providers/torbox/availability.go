@@ -41,6 +41,32 @@ type availability struct {
 	retryAfter time.Time
 }
 
+// Only cancellation of the caller running a shared lookup allows a retry.
+// A provider timeout can wrap a context error and must still back off.
+var errLookupOwnerCanceled = errors.New("torbox availability lookup owner canceled")
+
+func sharedAvailability(ctx context.Context, group *singleflight.Group, key string, lookup func() (any, error)) (any, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		result := group.DoChan(key, lookup)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case r := <-result:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if r.Err != errLookupOwnerCanceled {
+				return r.Val, r.Err
+			}
+			// Live waiters rejoin under the same key. One supplies its
+			// own context and the rest share the replacement request.
+		}
+	}
+}
+
 // CheckFile checks provider placement, not the contents of a file. The
 // account list is a fast path for positives only. A missing or unfinished
 // download may simply have been added or completed since the list was read.
@@ -68,7 +94,8 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		return err
 	}
 
-	result := snap.checks.DoChan(id+":"+strings.ToLower(infohash), func() (any, error) {
+	key := id + ":" + strings.ToLower(infohash)
+	_, err = sharedAvailability(ctx, &snap.checks, key, func() (any, error) {
 		if known, err := snap.lookup(id, infohash); known {
 			return nil, err
 		}
@@ -76,7 +103,7 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		// Share a confirmed absence with concurrent callers only. A later
 		// check must be able to observe recovery. Back off on uncertain errors.
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, errLookupOwnerCanceled
 		}
 		if !errors.Is(err, customerror.HosterUnavailableError) {
 			item := availability{hash: infohash}
@@ -91,25 +118,20 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		}
 		return nil, err
 	})
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case r := <-result:
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		// A slow response can arrive after a newer list has already
-		// observed recovery. Only its original snapshot can use it.
-		if current, _ := tb.availability.current(); current != snap {
-			return common.ErrPresenceUnverifiable
-		}
-		// Legacy links can be bare file IDs rather than torrent IDs. A
-		// matching hash can confirm presence, but a miss proves nothing.
-		if !qualified && errors.Is(r.Err, customerror.HosterUnavailableError) {
-			return common.ErrPresenceUnverifiable
-		}
-		return r.Err
+	if err != nil && !errors.Is(err, customerror.HosterUnavailableError) {
+		return err
 	}
+	// A slow response can arrive after a newer list has already
+	// observed recovery. Only its original snapshot can use it.
+	if current, _ := tb.availability.current(); current != snap {
+		return common.ErrPresenceUnverifiable
+	}
+	// Legacy links can be bare file IDs rather than torrent IDs. A
+	// matching hash can confirm presence, but a miss proves nothing.
+	if !qualified && err != nil {
+		return common.ErrPresenceUnverifiable
+	}
+	return err
 }
 
 func (s *downloadSnapshot) lookup(id, hash string) (bool, error) {
@@ -145,13 +167,13 @@ func (tb *Torbox) downloadList(ctx context.Context) (*downloadSnapshot, error) {
 	if s, err := c.current(); s != nil || err != nil {
 		return s, err
 	}
-	result := c.load.DoChan("list", func() (any, error) {
+	result, err := sharedAvailability(ctx, &c.load, "list", func() (any, error) {
 		if s, err := c.current(); s != nil || err != nil {
 			return s, err
 		}
 		s, err := tb.loadDownloadPresentBoundedContext(ctx, torboxTorrentListMaxPages, torboxTorrentListMaxItems)
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, errLookupOwnerCanceled
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -163,18 +185,10 @@ func (tb *Torbox) downloadList(ctx context.Context) (*downloadSnapshot, error) {
 		c.expires = time.Now().Add(downloadListTTL)
 		return s, nil
 	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-result:
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if r.Err != nil {
-			return nil, r.Err
-		}
-		return r.Val.(*downloadSnapshot), nil
+	if err != nil {
+		return nil, err
 	}
+	return result.(*downloadSnapshot), nil
 }
 
 func (tb *Torbox) loadDownloadPresentBoundedContext(ctx context.Context, maxPages, maxItems int) (*downloadSnapshot, error) {

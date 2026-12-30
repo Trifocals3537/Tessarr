@@ -12,6 +12,7 @@ import (
 
 	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/pkg/debrid/common"
+	"golang.org/x/sync/singleflight"
 )
 
 // A sweep may see a download that was added or finished after a previous
@@ -137,6 +138,96 @@ func TestCheckFileCoalescesRefreshAndLetsWaitersCancel(t *testing.T) {
 	}
 	if lists.Load() != 1 || details.Load() != 1 {
 		t.Fatalf("list calls = %d, exact lookups = %d", lists.Load(), details.Load())
+	}
+}
+
+// The waiter's Done channel is read after it joins the in-flight request.
+// Signal that point so the initiating caller can be canceled without sleeps.
+type availabilityWaiter struct {
+	context.Context
+	joined func()
+}
+
+func (c availabilityWaiter) Done() <-chan struct{} {
+	c.joined()
+	return c.Context.Done()
+}
+
+func TestCheckFileOwnerCancellation(t *testing.T) {
+	for _, tc := range []struct{ name, endpoint, waiterID string }{
+		{"list shared by different torrents", "/api/torrents/mylist", "43"},
+		{"lookup shared by different files", "/api/torrents/myitem", "42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			entered := make(chan struct{})
+			var attempts atomic.Int32
+			tb := newCachedCheckTorbox(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tc.endpoint && attempts.Add(1) == 1 {
+					close(entered)
+					select {
+					case <-r.Context().Done():
+					case <-ctx.Done():
+					}
+					return
+				}
+				if r.URL.Path == "/api/torrents/mylist" {
+					fmt.Fprint(w, `{"success":true,"data":[]}`)
+					return
+				}
+				if r.URL.Path != "/api/torrents/myitem" || r.URL.Query().Get("id") != tc.waiterID {
+					t.Errorf("unexpected lookup: %s", r.URL)
+				}
+				fmt.Fprintf(w, `{"success":true,"data":{"id":%s,"hash":"hash%s","download_present":true,"download_finished":true}}`, tc.waiterID, tc.waiterID)
+			})
+
+			owner, cancel := context.WithCancel(ctx)
+			defer cancel()
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- tb.CheckFile(owner, "hash42", "torbox://42/1") }()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("first lookup did not start")
+			}
+
+			joined := make(chan struct{})
+			waiter := availabilityWaiter{ctx, sync.OnceFunc(func() { close(joined) })}
+			go func() { second <- tb.CheckFile(waiter, "hash"+tc.waiterID, "torbox://"+tc.waiterID+"/2") }()
+			select {
+			case <-joined:
+			case <-ctx.Done():
+				t.Fatal("waiter did not join the shared lookup")
+			}
+			cancel()
+			if err := <-first; !errors.Is(err, context.Canceled) {
+				t.Fatalf("initiating caller got %v", err)
+			}
+			if err := <-second; err != nil {
+				t.Fatalf("live waiter inherited another caller's cancellation: %v", err)
+			}
+			if got := attempts.Load(); got != 2 {
+				t.Fatalf("expected one canceled attempt and one retry, got %d requests", got)
+			}
+		})
+	}
+}
+
+func TestSharedAvailabilityDoesNotRetryProviderErrors(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		var group singleflight.Group
+		calls := 0
+		_, err := sharedAvailability(t.Context(), &group, "lookup", func() (any, error) {
+			calls++
+			if calls > 1 {
+				return nil, errors.New("unexpected retry")
+			}
+			return nil, fmt.Errorf("provider request: %w", cause)
+		})
+		if !errors.Is(err, cause) || calls != 1 {
+			t.Fatalf("provider error %v: got %v after %d calls", cause, err, calls)
+		}
 	}
 }
 

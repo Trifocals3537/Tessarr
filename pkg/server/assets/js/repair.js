@@ -172,10 +172,13 @@ class RepairManager {
             const last = this.latestStatus;
             const finished = last.active_run && last.active_run.id !== status.active_run?.id;
             const changed = last.health_counts && ['broken', 'unknown'].some(key => last.health_counts[key] !== status.health_counts?.[key]);
+            // Background checks can update incomplete reasons without changing health totals.
+            const eventsChanged = last.event_queue && status.event_queue &&
+                last.event_queue.processed !== status.event_queue.processed;
             this.latestStatus = status;
             this.statusFailed = false;
             this.renderStatus(status);
-            if (this.section === 'attention' && (finished || changed)) this.loadBroken();
+            if (this.section === 'attention' && (finished || changed || eventsChanged)) this.loadBroken();
             if (this.section === 'history' && finished) this.loadHistory();
         } catch {
             if (revision !== this.statusRevision) return;

@@ -144,6 +144,34 @@ test('Needs attention includes inconclusive checks while the review list stays b
     assert.equal(fields.brokenCountBadge.textContent, 1);
 });
 
+test('Needs attention refreshes when a background check finishes with unchanged totals', async t => {
+    const {manager} = fixture();
+    delete manager.loadStatus;
+    let refreshes = 0;
+    Object.assign(manager, {
+        section:'attention', statusRevision:0, renderStatus() {},
+        loadBroken() { refreshes++; }
+    });
+    t.after(() => clearTimeout(manager.statusTimer));
+    async function poll(processed) {
+        manager.fetchJSON = async () => ({
+            health_counts:{broken:1, unknown:2}, event_queue:{processed}
+        });
+        await manager.loadStatus();
+    }
+    await poll(0);
+    assert.equal(refreshes, 0, 'opening the panel already loads the list');
+    await poll(1);
+    assert.equal(refreshes, 1, 'an unknown entry can now have an incomplete reason');
+    await poll(1);
+    assert.equal(refreshes, 1, 'unchanged polls should not reload the list');
+    await poll(3);
+    assert.equal(refreshes, 2, 'several completions need just one refresh');
+    manager.section = 'history';
+    await poll(4);
+    assert.equal(refreshes, 2, 'do not reload an inactive panel');
+});
+
 test('queue uses the verified name in the repair fragment and preserves the base path', () => {
     window.tessarrUtils = {joinURL:(base,path) => base+path};
     const dashboard = Object.create(globalThis.TessarrTorrentDashboard.prototype);

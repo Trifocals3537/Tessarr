@@ -59,9 +59,7 @@ type Torbox struct {
 	Profile               *types.Profile
 	profileMu             sync.Mutex
 	config                config.Debrid
-	downloadPresentCache  sync.Map
-	downloadPresentMu     sync.Mutex
-	downloadPresentLoaded bool
+	availability          downloadCache
 }
 
 var _ common.ContextTorrentLister = (*Torbox)(nil)
@@ -199,9 +197,10 @@ func (tb *Torbox) doGetContextBounded(
 	}
 	defer resp.Body.Close()
 
-	// Exact-ID absence must come from the provider's typed error, not a generic
-	// proxy/CDN 404 page. Other non-success responses keep their existing path.
-	exactNotFound := resp.StatusCode == http.StatusNotFound && endpoint == "/api/torrents/mylist" && queryParams["id"] != ""
+	// The repair endpoint also has a documented JSON 404. Its caller must
+	// validate that envelope before treating a missing ID as evidence.
+	exactNotFound := resp.StatusCode == http.StatusNotFound && queryParams["id"] != "" &&
+		(endpoint == "/api/torrents/mylist" || endpoint == "/api/torrents/myitem")
 	if result != nil && ((resp.StatusCode >= 200 && resp.StatusCode < 300) || exactNotFound) && resp.ContentLength != 0 {
 		if err := utils.DecodeJSONResponseBounded(resp.Body, result, maxResponseBytes); err != nil {
 			return resp, err
@@ -645,81 +644,6 @@ func (tb *Torbox) GetTorrentContext(ctx context.Context, torrentId string) (*typ
 	return t, nil
 }
 
-func (tb *Torbox) loadDownloadPresentContext(ctx context.Context) error {
-	return tb.loadDownloadPresentBoundedContext(
-		ctx,
-		torboxTorrentListMaxPages,
-		torboxTorrentListMaxItems,
-	)
-}
-
-func (tb *Torbox) loadDownloadPresentBoundedContext(ctx context.Context, maxPages, maxItems int) error {
-	if maxPages <= 0 || maxItems <= 0 {
-		return fmt.Errorf("torbox download-present list bounds must be positive")
-	}
-
-	offset := 0
-	present := make(map[string]bool)
-	for page := 0; page < maxPages; page++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var res TorrentsListResponse
-		resp, err := tb.doGetContext(ctx, "/api/torrents/mylist", map[string]string{"offset": fmt.Sprintf("%d", offset)}, &res)
-		if err != nil {
-			return fmt.Errorf(
-				"torbox download-present page %d at offset %d: %w",
-				page+1,
-				offset,
-				err,
-			)
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
-		}
-		if !res.Success || res.Data == nil {
-			return fmt.Errorf("torbox API returned an unsuccessful download-present list response")
-		}
-		if len(*res.Data) == 0 {
-			tb.downloadPresentCache = sync.Map{}
-			for id, isPresent := range present {
-				tb.downloadPresentCache.Store(id, isPresent)
-			}
-			tb.logger.Info().Int("count", len(present)).Msg("loaded download_present cache for repair")
-			return nil
-		}
-		if len(*res.Data) > maxItems-len(present) {
-			return fmt.Errorf(
-				"torbox download-present list exceeds %d items",
-				maxItems,
-			)
-		}
-		for _, torrent := range *res.Data {
-			id := strconv.Itoa(torrent.Id)
-			if _, exists := present[id]; exists {
-				return fmt.Errorf(
-					"torbox download-present list repeated torrent ID %q at offset %d",
-					id,
-					offset,
-				)
-			}
-			present[id] = torrent.DownloadPresent
-		}
-		nextOffset := offset + len(*res.Data)
-		if nextOffset <= offset {
-			return fmt.Errorf(
-				"torbox download-present list made no offset progress from %d",
-				offset,
-			)
-		}
-		offset = nextOffset
-	}
-	return fmt.Errorf(
-		"torbox download-present list exceeds %d non-empty pages",
-		maxPages,
-	)
-}
-
 func (tb *Torbox) UpdateTorrent(t *types.Torrent) error {
 	return tb.updateTorrentContext(context.Background(), t)
 }
@@ -1128,41 +1052,6 @@ func (tb *Torbox) RefreshDownloadLinksContext(ctx context.Context) error {
 		}
 		return tb.fetchDownloadLinks(account)
 	})
-}
-
-func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	tb.downloadPresentMu.Lock()
-	if err := ctx.Err(); err != nil {
-		tb.downloadPresentMu.Unlock()
-		return err
-	}
-	if !tb.downloadPresentLoaded {
-		if err := tb.loadDownloadPresentContext(ctx); err != nil {
-			tb.downloadPresentMu.Unlock()
-			return err
-		}
-		tb.downloadPresentLoaded = true
-	}
-	tb.downloadPresentMu.Unlock()
-
-	torrentID := link
-	if after, ok := strings.CutPrefix(link, "torbox://"); ok {
-		parts := strings.SplitN(after, "/", 2)
-		if len(parts) > 0 {
-			torrentID = parts[0]
-		}
-	}
-
-	if present, ok := tb.downloadPresentCache.Load(torrentID); ok {
-		if !present.(bool) {
-			return customerror.HosterUnavailableError
-		}
-		return nil
-	}
-	return customerror.HosterUnavailableError
 }
 
 func (tb *Torbox) GetAvailableSlots() (int, error) {

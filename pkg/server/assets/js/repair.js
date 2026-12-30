@@ -1,5 +1,52 @@
 const repairElement = id => document.getElementById(id);
 const healthNames = {broken: 'Broken', repairing: 'Checking', stale: 'Recheck needed', healthy: 'Healthy', unknown: 'Unknown', unsupported: 'Unsupported'};
+const checkNames = {...healthNames, incomplete: 'Incomplete'};
+
+const incompleteCauses = new Map([
+    ['check_timeout', 'The entry check ran out of time.'],
+    ['check_cancelled', 'The entry check was cancelled.'],
+    ['probe_timeout', 'The file check timed out.'],
+    ['probe_cancelled', 'The file check was cancelled.'],
+    ['failed_range_evidence_unavailable', 'The failed playback range was not recorded. A general file check cannot verify that read.'],
+    ['failed_range_evidence_incomplete', 'Only some failed playback ranges were recorded. A general file check cannot verify the missing ranges.'],
+    ['failed_range_identity_changed', 'The saved playback range no longer matches the file.'],
+    ['failed_range_check_incomplete', 'Tessarr could not verify all the bytes in the failed playback range.'],
+    ['probe_target_changed', 'The file or its source changed during the check.'],
+    ['probe_target_unavailable', 'Tessarr could not verify the current source.'],
+    ['progress_persistence_failed', 'Tessarr could not save the file check.'],
+    ['protocol_skipped', 'The file was outside the selected protocol.'],
+    ['missing_infohash', 'The file has no source identifier.'],
+    ['entry_not_found', 'Tessarr could not load the source entry.'],
+    ['placement_not_found', 'The active provider has no matching entry.'],
+    ['placement_file_not_found', 'The active provider has no matching file.'],
+    ['usenet_client_not_configured', 'No Usenet client is configured.'],
+    ['provider_check_unsupported', 'The provider does not support this check.'],
+    ['provider_probe_error', 'The provider returned no conclusive result.'],
+    ['usenet_probe_error', 'The Usenet check returned no conclusive result.'],
+    ['unrestrict_link_error', 'Tessarr could not verify the download link.'],
+    ['no_active_files', 'There were no active files to check.']
+]);
+
+function incompleteDetails(detail, h) {
+    const groups = new Map();
+    for (const name of h.incomplete_files || []) {
+        const reason = Object.hasOwn(h.incomplete_reasons || {}, name) ? h.incomplete_reasons[name] : h.incomplete_reason;
+        if (!groups.has(reason)) groups.set(reason, []);
+        groups.get(reason).push(name);
+    }
+    if (h.incomplete_reason && !groups.has(h.incomplete_reason)) groups.set(h.incomplete_reason, []);
+    for (const [reason, names] of groups) {
+        const explanation = incompleteCauses.get(reason) || 'The check did not finish. Recheck this entry for details.';
+        if (!names.length) {
+            detail.append(repairNode('p', '', explanation));
+            continue;
+        }
+        const group = repairNode('details', 'issue-file');
+        group.append(repairNode('summary', '', explanation + ' · ' + names.length + (names.length === 1 ? ' file' : ' files')));
+        group.append(repairNode('p', 'work-muted', names.join(' · ')));
+        detail.append(group);
+    }
+}
 
 function repairNode(tag, className, text) {
     const element = document.createElement(tag);
@@ -124,7 +171,7 @@ class RepairManager {
             if (revision !== this.statusRevision) return;
             const last = this.latestStatus;
             const finished = last.active_run && last.active_run.id !== status.active_run?.id;
-            const changed = last.health_counts && last.health_counts.broken !== status.health_counts?.broken;
+            const changed = last.health_counts && ['broken', 'unknown'].some(key => last.health_counts[key] !== status.health_counts?.[key]);
             this.latestStatus = status;
             this.statusFailed = false;
             this.renderStatus(status);
@@ -181,13 +228,16 @@ class RepairManager {
         const revision = ++this.listRevision;
         const target = this.target;
         try {
-            const rows = await this.fetchJSON(this.api + '/repair/health?status=broken');
+            const rows = await this.fetchJSON(this.api + '/repair/health?status=broken&include_incomplete=true');
             if (revision !== this.listRevision || this.section !== 'attention') return;
             if (!Array.isArray(rows)) throw new Error('Invalid check data');
-            const entries = rows.filter(h => h.entry_name && !h.cleared && !h.archived && h.status === 'broken');
-            entries.sort((a, b) => (Date.parse(b.last_failed_at) - Date.parse(a.last_failed_at)) ||
+            const entries = rows.filter(h => h.entry_name && !h.cleared && !h.archived &&
+                (h.status === 'broken' || this.checkStatus(h, false) === 'incomplete'));
+            entries.sort((a, b) => Number(b.status === 'broken') - Number(a.status === 'broken') ||
+                Date.parse(b.last_checked_at) - Date.parse(a.last_checked_at) ||
                 a.entry_name.localeCompare(b.entry_name));
             const total = entries.length;
+            const broken = entries.filter(h => h.status === 'broken').length;
             let notice = '';
             if (target) {
                 const index = entries.findIndex(h => h.entry_name === target);
@@ -198,15 +248,15 @@ class RepairManager {
                     if (revision !== this.listRevision || this.section !== 'attention') return;
                     if (h && h.entry_name === target && !h.archived && !h.cleared) {
                         entries.unshift(h);
-                        notice = 'Showing the linked entry followed by any broken entries.';
-                    } else notice = 'The linked check is no longer available. Showing current broken entries.';
+                        notice = 'Showing the linked entry first.';
+                    } else notice = 'The linked check is no longer available.';
                 }
             }
-            $('issueTitle').textContent = entries.length > total ? 'Entry checks' : 'Broken entries';
+            $('issueTitle').textContent = entries.length > total ? 'Entry checks' : 'Broken and incomplete checks';
             $('attentionNotice').hidden = !notice;
             $('attentionNotice').textContent = notice;
             this.entries = entries;
-            this.count(total);
+            this.count(broken);
             this.showPage(this.page, true);
         } catch {
             if (revision !== this.listRevision) return;
@@ -231,7 +281,7 @@ class RepairManager {
         }
         list.replaceChildren(...rows.map((h, i) => this.issue(h, i)));
         if (!n) list.append(repairNode('p', 'work-empty', this.pending.size ?
-            'Rechecking entries…' : 'No entries are marked broken. Run checks to update library health.'));
+            'Rechecking entries…' : 'No broken or incomplete checks. Run checks to update library health.'));
         $('brokenFooter').hidden = !n;
         $('brokenPaginationInfo').textContent = `${start + 1}–${start + rows.length} of ${n}`;
         $('brokenPaginationControls').hidden = pages <= 1;
@@ -257,6 +307,7 @@ class RepairManager {
 
     checkStatus(h, includePending = true) {
         if ((includePending && this.pending.has(h.entry_name)) || h.status === 'repairing') return 'repairing';
+        if (h.dirty && (h.incomplete_reason || h.incomplete_files?.length)) return 'incomplete';
         if (h.dirty) return 'stale';
         const overdue = repairTime(h.next_check_due_at) && Date.parse(h.next_check_due_at) <= Date.now();
         if (h.status === 'healthy' && (!repairTime(h.last_checked_at) || overdue)) return 'stale';
@@ -275,11 +326,11 @@ class RepairManager {
         const copy = repairNode('span', 'issue-name', name);
         const protocol = h.protocol === 'nzb' ? 'Usenet' : h.protocol === 'torrent' ? 'Torrent' : '';
         const count = h.broken_count || h.broken_files?.length;
-        const summary = count && status === 'broken' ? `${count} of ${h.file_count || count} files failed` : '';
+        const summary = count && (status === 'broken' || status === 'incomplete') ? `${count} of ${h.file_count || count} files failed` : '';
         const when = repairTime(h.last_checked_at);
         copy.append(repairNode('span', 'work-muted', [protocol, summary, when && 'Checked ' + when].filter(Boolean).join(' · ')));
-        const badge = repairNode('span', 'work-tag', healthNames[status] || 'Unknown');
-        badge.dataset.tone = ({broken:'bad', repairing:'busy', stale:'warn', healthy:'good'})[status] || '';
+        const badge = repairNode('span', 'work-tag', checkNames[status] || 'Unknown');
+        badge.dataset.tone = ({broken:'bad', repairing:'busy', stale:'warn', incomplete:'warn', healthy:'good'})[status] || '';
         const caret = repairNode('i', 'bi bi-chevron-down');
         caret.setAttribute('aria-hidden','true');
         toggle.append(copy, badge, caret);
@@ -310,10 +361,15 @@ class RepairManager {
             'Recheck before requesting a replacement. A recheck alone leaves files in place.' :
             'No linked Arr file is available for replacement. Run a check by media ID to look up the Arr files.';
         if (status === 'stale') guidance = 'This check is out of date. Recheck the entry before acting on earlier results.';
+        if (status === 'incomplete') guidance = files.length ?
+            'Some files failed. Replacement is unavailable until the check finishes.' :
+            'No failures confirmed yet. The entry still needs verification.';
         if (status === 'repairing') guidance = 'A check is in progress. Previous results may change.';
         if (status === 'healthy') guidance = 'The latest entry check passed.';
         detail.append(repairNode('p', '', guidance));
-        if (h.failure_reason || h.dirty_reason) {
+        if (status === 'incomplete') {
+            incompleteDetails(detail, h);
+        } else if (h.failure_reason || h.dirty_reason) {
             detail.append(repairNode('p', 'work-muted', h.dirty_reason || h.failure_reason));
         }
         for (const file of files) {
@@ -323,7 +379,7 @@ class RepairManager {
                 file.media_id && 'Media ID ' + file.media_id, file.episode_id && 'Episode ID ' + file.episode_id,
                 file.arr_file_id && 'File ID ' + file.arr_file_id].filter(Boolean);
             if (facts.length) row.append(repairNode('p', 'work-muted', facts.join(' · ')));
-            if (file.reason && file.reason !== h.failure_reason) row.append(repairNode('p', '', file.reason));
+            if (file.reason && (status === 'incomplete' || file.reason !== h.failure_reason)) row.append(repairNode('p', '', file.reason));
             detail.append(row);
         }
         const actions = repairNode('div', 'app-actions');
@@ -365,7 +421,7 @@ class RepairManager {
                 if (state.status !== 'repairing' && (state.last_checked_at !== h.last_checked_at ||
                     state.status !== h.status || state.dirty !== h.dirty)) {
                     const status = this.checkStatus(state, false);
-                    this.toast(`Latest check · ${healthNames[status] || 'Unknown'}`,
+                    this.toast(`Latest check · ${checkNames[status] || 'Unknown'}`,
                         status === 'healthy' ? 'success' : 'info');
                     return;
                 }

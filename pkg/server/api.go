@@ -1123,9 +1123,12 @@ type entryHealthResponse struct {
 
 func (s *Server) handleListEntryHealth(w http.ResponseWriter, r *http.Request) {
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	includeIncomplete := r.URL.Query().Get("include_incomplete") == "true"
 	out := make([]entryHealthResponse, 0)
 	err := s.manager.Storage().ForEachEntryHealth(func(state *storage.EntryHealth) error {
-		if statusFilter != "" && string(state.Status) != statusFilter {
+		// An ordinary dirty entry may simply be awaiting its first check.
+		incomplete := state.Dirty && (state.IncompleteReason != "" || len(state.IncompleteFiles) != 0)
+		if statusFilter != "" && string(state.Status) != statusFilter && !(includeIncomplete && incomplete) {
 			return nil
 		}
 		out = append(out, entryHealthResponse{state, manager.ReplacementRevision(state)})

@@ -329,7 +329,7 @@ func (s *Storage) prepareHealthRenameLocked(previous, replacement *Entry) error 
 	if missingLegacyReadEvidence(h) {
 		h.FailedReadsIncomplete = true
 		h.DirtyRevision++
-		h.ProbeProgress = nil
+		h.invalidateProbe()
 		if err := s.putEntryHealthLocked(h); err != nil {
 			return err
 		}
@@ -448,7 +448,7 @@ func (s *Storage) bindOwnedHealthLocked(alias, canonical, owner string) error {
 				dest.DirtyReason = "health_identity_changed"
 			}
 			dest.DirtyRevision = max(dest.DirtyRevision, source.DirtyRevision) + 1
-			dest.ProbeProgress = nil
+			dest.invalidateProbe()
 			dest.NextCheckDueAt = time.Time{}
 			for _, f := range source.FailedReads {
 				addFailedRead(dest, f)

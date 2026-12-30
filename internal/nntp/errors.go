@@ -9,6 +9,9 @@ import (
 	"os"
 	"strings"
 	"syscall"
+
+	"github.com/Trifocals3537/tessarr/internal/customerror"
+	"github.com/Trifocals3537/tessarr/internal/nntp/yenc"
 )
 
 // Error types for NNTP operations
@@ -212,7 +215,16 @@ func NewYencDecodeError(err error) *Error {
 	}
 }
 
-func classifyTransferError(message string, err error) *Error {
+// A failed transfer can leave body bytes or the terminator unread. Never
+// return that connection to the pool, even when another provider succeeds.
+func (c *Connection) transferError(message string, err error) error {
+	_ = c.Close()
+	if customerror.IsDestinationWriteError(err) {
+		return err
+	}
+	if errors.Is(err, yenc.ErrInvalidPayload) {
+		return &Error{Type: ErrorTypeArticleNotFound, ArticleReason: ArticleInvalidPayload, Message: "invalid article payload", Err: err}
+	}
 	wrapped := fmt.Errorf("%s: %w", message, err)
 	switch {
 	case isTimeoutLike(err):

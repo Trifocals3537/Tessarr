@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/sourcegraph/conc/iter"
+	"golang.org/x/net/html/charset"
 )
 
 var ErrMoreRarDataNeeded = fmt.Errorf("rar: need more data")
@@ -96,6 +99,51 @@ var (
 	regularExtPattern    = regexp.MustCompile(`\.[^ "\.]*$`)
 )
 
+// ParseSource keeps import and recovery on the same article identities.
+// nzbparser.Parse discards repeated IDs before callers can check for
+// conflicting sizes or positions. Decode into the same file types, then
+// merge equal subjects and collapse only identical segment records.
+func ParseSource(content []byte) (*nzbparser.Nzb, error) {
+	var doc struct {
+		XMLName xml.Name `xml:"nzb"`
+		Comment string   `xml:",comment"`
+		Meta    []struct {
+			Key   string `xml:"type,attr"`
+			Value string `xml:",innerxml"`
+		} `xml:"head>meta"`
+		Files nzbparser.NzbFiles `xml:"file"`
+	}
+	decoder := xml.NewDecoder(bytes.NewReader(content))
+	decoder.CharsetReader = charset.NewReaderLabel
+	decoder.Strict = false // Match nzbparser's handling of legacy entities.
+	if err := decoder.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("unable to parse NZB file: %w", err)
+	}
+	raw := &nzbparser.Nzb{Comment: doc.Comment, Meta: make(map[string]string, len(doc.Meta))}
+	for _, meta := range doc.Meta {
+		raw.Meta[meta.Key] = meta.Value
+	}
+	bySubject := make(map[string]int, len(doc.Files))
+	for _, file := range doc.Files {
+		if i, ok := bySubject[file.Subject]; ok {
+			raw.Files[i].Segments = append(raw.Files[i].Segments, file.Segments...)
+			continue
+		}
+		bySubject[file.Subject] = len(raw.Files)
+		raw.Files = append(raw.Files, file)
+	}
+	for i, file := range raw.Files {
+		for j := range file.Segments {
+			file.Segments[j].Id = strings.Trim(file.Segments[j].Id, " \t\r\n")
+		}
+		sort.Sort(file.Segments)
+		raw.Files[i].Segments = slices.Compact(file.Segments)
+	}
+	nzbparser.ScanNzbFile(raw)
+	sort.Sort(raw.Files)
+	return raw, nil
+}
+
 func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) (nzb *storage.NZB, groups map[string]*FileGroup, err error) {
 	// Recover from panics to prevent crashes
 	defer func() {
@@ -105,8 +153,7 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 		}
 	}()
 
-	// Parse raw XML
-	raw, err := nzbparser.Parse(bytes.NewReader(content))
+	raw, err := ParseSource(content)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse NZB content: %w", NewInvalidNZBError(err))
 	}

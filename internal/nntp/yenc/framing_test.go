@@ -47,22 +47,25 @@ func TestPureGoDecoderPreservesNextNNTPResponse(t *testing.T) {
 	}
 }
 
-func TestPureGoNNTPDecoderRejectsTruncatedFraming(t *testing.T) {
-	original := UsePureGo
-	UsePureGo = true
-	defer func() { UsePureGo = original }()
+func TestNNTPDecoderDistinguishesTruncatedTransportFromBadArticle(t *testing.T) {
 	article := yencEncode([]byte("payload"), "video.mkv", 0, 0, 0)
-	for _, test := range []struct{ name, wire string }{
-		{"missing terminator", article},
-		{"partial terminator", article + "."},
-		{"missing yend", "=ybegin line=128 size=1 name=video.mkv\r\nK\r\n.\r\n"},
-		{"missing ybegin", ".\r\n"},
+	const prefix = "=ybegin line=128 size=1 name=video.mkv\r\nK\r\n"
+	for _, test := range []struct {
+		name, wire string
+		want       error
+	}{
+		{"missing terminator", article, io.ErrUnexpectedEOF},
+		{"partial terminator", article + ".", io.ErrUnexpectedEOF},
+		{"dropped mid-body", prefix, io.ErrUnexpectedEOF},
+		{"missing yend", prefix + ".\r\n", ErrInvalidPayload},
+		{"missing ybegin", ".\r\n", ErrInvalidPayload},
+		{"wrong size", strings.Replace(prefix, "size=1", "size=2", 1) + "=yend size=1\r\n.\r\n", ErrInvalidPayload},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dec := AcquireNNTPDecoder(bufio.NewReader(strings.NewReader(test.wire)))
 			defer ReleaseDecoder(dec)
-			if _, err := io.ReadAll(dec); !errors.Is(err, io.ErrUnexpectedEOF) {
-				t.Fatalf("truncated response error = %v, want io.ErrUnexpectedEOF", err)
+			if _, err := io.ReadAll(dec); !errors.Is(err, test.want) || errors.Is(err, ErrInvalidPayload) != (test.want == ErrInvalidPayload) {
+				t.Fatalf("response error = %v, want %v", err, test.want)
 			}
 		})
 	}

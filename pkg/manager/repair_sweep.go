@@ -468,7 +468,7 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 
 func usenetContentFailureReason(err error) string {
 	var deferred *customerror.DeferredArticleFailure
-	if isDeferredReadFailure(err) || errors.As(err, &deferred) {
+	if IsDeferredReadFailure(err) || errors.As(err, &deferred) {
 		return ""
 	}
 	switch {

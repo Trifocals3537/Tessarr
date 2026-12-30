@@ -20,7 +20,7 @@ const (
 )
 
 func classifyTerminalReadFailure(err error) (class string, retryable bool) {
-	if isDeferredReadFailure(err) {
+	if IsDeferredReadFailure(err) {
 		return "local_cooldown", true
 	}
 	err = withoutDeferredArticleFailures(err)
@@ -29,6 +29,8 @@ func classifyTerminalReadFailure(err error) (class string, retryable bool) {
 		return "none", false
 	case errors.Is(err, context.Canceled):
 		return "canceled", false
+	case customerror.IsDestinationWriteError(err):
+		return "local_write", false
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout", true
 	case errors.Is(err, storage.ErrInvalidNZBMap):
@@ -97,7 +99,7 @@ func withoutDeferredArticleFailures(err error) error {
 	if !errors.As(err, &deferred) {
 		return err
 	}
-	if isDeferredReadFailure(err) {
+	if IsDeferredReadFailure(err) {
 		return nil
 	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -137,8 +139,13 @@ func allReadFailureCauses(err error, matches func(error) bool) bool {
 	return allReadFailureCauses(errors.Unwrap(err), matches)
 }
 
-func isDeferredReadFailure(err error) bool {
+// IsDeferredReadFailure reports whether all attempts were blocked locally
+// without observing a new source failure.
+func IsDeferredReadFailure(err error) bool {
 	return allReadFailureCauses(err, func(cause error) bool {
+		if cause == errProviderProbeInProgress {
+			return true
+		}
 		switch e := cause.(type) {
 		case streamFileCircuitOpenError, *streamFileCircuitOpenError, *customerror.DeferredArticleFailure:
 			return true
@@ -201,7 +208,8 @@ func (m *Manager) RecordTerminalReadFailure(entry *storage.Entry, filename strin
 
 	persisted := false
 	queued := false
-	observed := !isDeferredReadFailure(err)
+	// A failed local write says nothing about the health of the content.
+	observed := !IsDeferredReadFailure(err) && class != "local_write"
 	upstreamObserved := observed && class != "invalid_nzb_map"
 	healthName := entry.Name
 	// A local cooldown has not attempted the range upstream. Recording it as

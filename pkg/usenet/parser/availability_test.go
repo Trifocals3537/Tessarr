@@ -96,6 +96,14 @@ func TestArticleProbeFailuresPreservesTransientAndMixedFailures(t *testing.T) {
 			errs: []error{nntp.NewTimeoutError(errors.New("deadline"))},
 		},
 		{
+			name: "corrupt article",
+			errs: []error{&nntp.Error{Type: nntp.ErrorTypeArticleNotFound, ArticleReason: nntp.ArticleInvalidPayload}},
+		},
+		{
+			name: "missing and corrupt copies",
+			errs: []error{&nntp.Error{Type: nntp.ErrorTypeArticleNotFound, ArticleReason: nntp.ArticleMixedUnavailable}},
+		},
+		{
 			name: "missing and timeout",
 			errs: []error{
 				&nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430},

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/rs/zerolog"
 )
@@ -280,7 +281,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 	if err != nil {
 		sf.stats.DownloadErrors.Add(1)
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || customerror.IsDestinationWriteError(err) {
 			sf.cache.ReleaseFetching(segIdx)
 			return err
 		}
@@ -454,8 +455,9 @@ func (sf *SegmentFetcher) fetchWithRetry(ctx context.Context, segIdx int) error 
 		}
 		lastErr = err
 
-		// Don't retry permanent errors or cancellations.
-		if nntp.IsArticleNotFoundError(err) || ctx.Err() != nil || sf.ctx.Err() != nil {
+		// A fresh read can retry after a local write problem is resolved.
+		// Refetching the same article immediately cannot repair the destination.
+		if nntp.IsArticleNotFoundError(err) || customerror.IsDestinationWriteError(err) || ctx.Err() != nil || sf.ctx.Err() != nil {
 			return err
 		}
 	}

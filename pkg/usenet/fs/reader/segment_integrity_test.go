@@ -3,11 +3,38 @@ package reader
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
 	appConfig "github.com/Trifocals3537/tessarr/internal/config"
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/rs/zerolog"
 )
+
+func TestDestinationFailureStopsRetriesButAllowsNextRead(t *testing.T) {
+	cache := newIntegrityTestCache(t, SegmentMeta{MessageID: "fixture", Bytes: 4, EndOffset: 3})
+	calls := 0
+	cfg := Config{MaxConnections: 1, MaxRetries: 2, RetryDelay: 1}
+	cfg.RecoveredArticle = func(_ context.Context, _ SegmentMeta, dst io.Writer) (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, customerror.NewDestinationWriteError(io.ErrShortWrite)
+		}
+		_, err := io.WriteString(dst, "good")
+		return true, err
+	}
+	sf := NewSegmentFetcher(t.Context(), nil, cache, cfg, &ReaderStats{}, zerolog.Nop())
+	defer sf.Close()
+	if err := sf.EnsureSegments(t.Context(), 0, 0, 0); !errors.Is(err, io.ErrShortWrite) || calls != 1 || cache.GetState(0) != StateEmpty {
+		t.Fatalf("first read: %v, calls=%d, state=%v", err, calls, cache.GetState(0))
+	}
+	if err := sf.EnsureSegments(t.Context(), 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if data, ok := cache.Get(0); !ok || string(data) != "good" || calls != 2 {
+		t.Fatalf("second read: %q, ok=%v, calls=%d", data, ok, calls)
+	}
+}
 
 func TestSegmentWriterCommitsOnlyCompleteSlice(t *testing.T) {
 	cache := newIntegrityTestCache(t, SegmentMeta{

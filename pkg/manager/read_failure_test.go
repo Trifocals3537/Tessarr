@@ -106,6 +106,40 @@ func TestUsenetDeferredFailurePreservesDirtyRevisionAndRedactsCause(t *testing.T
 	}
 }
 
+func TestLocalWriteFailurePreservesHealthAndRedactsCause(t *testing.T) {
+	store, err := storage.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var logs bytes.Buffer
+	m := &Manager{storage: store, logger: zerolog.New(&logs)}
+	entry := &storage.Entry{Name: "fixture", InfoHash: "fixture-hash", Protocol: config.ProtocolNZB}
+	m.RecordTerminalReadFailure(entry, "file.mkv", 0, 4, &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, ArticleReason: nntp.ArticleInvalidPayload})
+	before, err := store.GetEntryHealth(entry.Name)
+	if err != nil || before.DirtyReason != "read_failure:invalid_article_data" {
+		t.Fatalf("bad article evidence: %+v, %v", before, err)
+	}
+	logs.Reset()
+	writeErr := customerror.NewDestinationWriteError(fmt.Errorf("sensitive-cache-path: %w", io.ErrUnexpectedEOF))
+	wrapped := fmt.Errorf("stream: %w", writeErr)
+	if strings.Contains(wrapped.Error(), "sensitive-cache-path") || !errors.Is(wrapped, io.ErrUnexpectedEOF) {
+		t.Fatalf("write error did not preserve a private cause: %v", wrapped)
+	}
+	if d := DiagnoseStreamFailure(wrapped); d.Class != "local_write" || d.Retryable || d.ArticleReason != "" || d.Status != 500 {
+		t.Fatalf("destination failure reported as a provider problem: %+v", d)
+	}
+	m.RecordTerminalReadFailure(entry, "file.mkv", 8, 4, wrapped)
+	after, err := store.GetEntryHealth(entry.Name)
+	if err != nil || after.DirtyRevision != before.DirtyRevision || after.DirtyReason != before.DirtyReason {
+		t.Fatalf("local failure replaced prior health evidence: %+v, %v", after, err)
+	}
+	if s := logs.String(); strings.Contains(s, "sensitive-cache-path") || !strings.Contains(s, `"failure_class":"local_write"`) ||
+		!strings.Contains(s, `"upstream_failure_observed":false`) || !strings.Contains(s, `"health_dirty_persisted":false`) {
+		t.Fatalf("incorrect local write diagnostics: %s", s)
+	}
+}
+
 func TestRecordTerminalReadFailureMarksDirtyRateLimitsAndRedactsError(t *testing.T) {
 	store, err := storage.NewStorage(t.TempDir())
 	if err != nil {
@@ -219,7 +253,7 @@ func TestLocalReadDeferralsDoNotInvalidateDurableProbeProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	linkCooldown := link.NewLinkError(errors.New("deferred"), link.CategoryThrottled, link.CodeLinkRefreshCooldown)
-	circuitCooldown := StreamError{Err: streamFileCircuitOpenError{}, Retryable: true}
+	circuitCooldown := NewStreamFileCircuitOpenError(0)
 	for _, failure := range []error{linkCooldown, circuitCooldown, errors.Join(linkCooldown, circuitCooldown)} {
 		class, retryable := classifyTerminalReadFailure(failure)
 		if class != "local_cooldown" || !retryable {

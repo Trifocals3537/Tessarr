@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	debridTypes "github.com/Trifocals3537/tessarr/pkg/debrid/types"
 	"github.com/Trifocals3537/tessarr/pkg/manager/link"
+	"github.com/Trifocals3537/tessarr/pkg/storage"
 )
 
 func localRefreshCooldownError() *link.Error {
@@ -86,6 +88,63 @@ func TestLocalRefreshCooldownDoesNotReopenProviderProbe(t *testing.T) {
 				t.Fatal("genuine failed trial no longer reopens provider degradation")
 			}
 		})
+	}
+}
+
+func TestBusyProviderProbeDoesNotInvalidateFileHealth(t *testing.T) {
+	store, err := storage.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	links := &failoverLinkService{errs: map[string]error{"primary": link.ErrRepeatedLinkRejection}}
+	m := newStreamFailoverTestManager(links, http.DefaultClient, "primary")
+	m.storage = store
+	entry := streamFailoverEntry("primary")
+	if err := store.SaveEntryHealth(&storage.EntryHealth{
+		EntryName: entry.Name, Protocol: entry.Protocol, Status: storage.HealthHealthy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(5000, 0)
+	weather := m.streamProviderWeather
+	weather.now = func() time.Time { return now }
+	for _, file := range []string{"one", "two", "three"} {
+		m.recordStreamProviderFailure("primary", file, retryableStreamFailure())
+	}
+	now = now.Add(streamProviderCooldown + time.Second)
+	if probe, allowed := weather.beginAttempt("primary"); !probe || !allowed {
+		t.Fatal("expected a recovery probe")
+	}
+	read := func() error {
+		err := m.Stream(t.Context(), entry, "video.mkv", 0, 3, io.Discard, nil, "test")
+		m.RecordTerminalReadFailure(entry, "video.mkv", 0, 4, err)
+		return err
+	}
+	blocked := read()
+	weather.releaseProbe("primary")
+	if calls := links.callOrder(); len(calls) != 0 {
+		t.Fatalf("blocked read reached the provider: %v", calls)
+	}
+	if d := DiagnoseStreamFailure(blocked); d.Class != "local_cooldown" || d.Status != http.StatusServiceUnavailable || !d.Retryable {
+		t.Errorf("blocked read diagnostic = %+v", d)
+	}
+	health, err := store.GetEntryHealth(entry.Name)
+	if err != nil || health.Status != storage.HealthHealthy || health.Dirty || len(health.FailedReads) != 0 {
+		t.Errorf("busy probe changed file health: %+v, %v", health, err)
+	}
+
+	rejected := read()
+	if !errors.Is(rejected, link.ErrRepeatedLinkRejection) {
+		t.Fatalf("expected a provider rejection after probe release, got %v", rejected)
+	}
+	if IsDeferredReadFailure(errors.Join(blocked, rejected)) {
+		t.Fatal("a busy probe masked another provider's rejection")
+	}
+	health, err = store.GetEntryHealth(entry.Name)
+	if err != nil || !health.Dirty || len(health.FailedReads) != 1 {
+		t.Fatalf("real provider rejection was lost: %+v, %v", health, err)
 	}
 }
 

@@ -56,7 +56,7 @@ func TestQuotaAdmissionCancellationWhileCleanupOwnsLock(t *testing.T) {
 		return newDFSTestStream([]byte{2}, 0), nil
 	}
 	dl := schedulerTestDownloader(dls, 1, 2, false)
-	defer dl.close()
+	defer dl.closeStream()
 	c.cleanupMu.Lock()
 	done := make(chan error, 1)
 	go func() { _, err := dl.streamChunk(1, 2, false); done <- err }()
@@ -189,7 +189,7 @@ func TestCacheWriterPreservesQuotaError(t *testing.T) {
 		return newDFSTestStream([]byte{2}, 0), nil
 	}
 	dl := schedulerTestDownloader(dls, 1, 2, false)
-	defer dl.close()
+	defer dl.closeStream()
 	n, err := dl.streamChunk(1, 2, false)
 	t.Logf("streamChunk n=%d err=%v quota=%+v", n, err, c.quota.snapshot())
 	if n != 0 || !errors.Is(err, ErrCacheDiskLimit) {

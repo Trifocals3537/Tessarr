@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Trifocals3537/tessarr/internal/customerror"
+	"github.com/Trifocals3537/tessarr/pkg/manager/link"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 	"github.com/puzpuzpuz/xsync/v4"
 )
@@ -268,6 +271,69 @@ func TestStreamSessionOptionsBoundTotalAttempts(t *testing.T) {
 	}
 	if got := len(source.openedAt()); got != 2 {
 		t.Fatalf("open attempts = %d, want 2", got)
+	}
+}
+
+func TestStreamSessionPreservesFreshRejectionAcrossCooldown(t *testing.T) {
+	service := &failoverLinkService{errs: map[string]error{
+		"primary": link.NewRefetchableError(link.ErrRepeatedLinkRejection, link.CodeRepeatedLinkRejection),
+	}}
+	m := newStreamFailoverTestManager(service, http.DefaultClient, "primary")
+	entry := streamFailoverEntry("primary")
+	read := func() error {
+		s, err := m.OpenStreamUntrackedWithOptions(t.Context(), entry, "video.mkv", 0,
+			StreamSessionOptions{MaxAttempts: 3, ResumeBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		_, err = s.Read(make([]byte, 4))
+		return err
+	}
+	if err := read(); !isRepeatedLinkRejection(err) {
+		t.Errorf("fresh rejection lost during retry: %v", err)
+	}
+	if err := read(); !IsDeferredReadFailure(err) || errors.Is(err, link.ErrRepeatedLinkRejection) {
+		t.Errorf("independent read replayed the previous rejection: %v", err)
+	}
+	if len(service.callOrder()) != 1 {
+		t.Fatal("a local cooldown reached the provider")
+	}
+}
+
+func TestStreamSessionStopsOnDestinationFailure(t *testing.T) {
+	for _, cause := range []error{io.ErrUnexpectedEOF, io.ErrNoProgress, context.DeadlineExceeded} {
+		source := &sessionSource{data: []byte("data")}
+		source.open = func(context.Context, int64) (io.ReadCloser, error) {
+			if len(source.openedAt()) == 1 {
+				return nil, customerror.NewDestinationWriteError(cause)
+			}
+			return io.NopCloser(bytes.NewReader(source.data)), nil
+		}
+		session := newTestStreamSession(t, source, 0)
+		n, err := session.Read(make([]byte, 4))
+		_ = session.Close()
+		if n != 0 || !errors.Is(err, cause) || !customerror.IsDestinationWriteError(err) || len(source.openedAt()) != 1 {
+			t.Errorf("destination %v: n=%d err=%v attempts=%v", cause, n, err, source.openedAt())
+		}
+	}
+}
+
+func TestStreamSessionPrimeForgetsPriorFailure(t *testing.T) {
+	source := &sessionSource{data: []byte("data")}
+	source.open = func(context.Context, int64) (io.ReadCloser, error) {
+		if len(source.openedAt()) == 1 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, NewStreamFileCircuitOpenError(time.Minute)
+	}
+	s := newTestStreamSession(t, source, 0)
+	defer s.Close()
+	if err := s.Prime(); !errors.Is(err, io.ErrUnexpectedEOF) || len(source.openedAt()) != 2 {
+		t.Fatalf("lost the first failure or retried through cooldown: %v", err)
+	}
+	if err := s.Prime(); !IsDeferredReadFailure(err) || len(source.openedAt()) != 3 {
+		t.Fatalf("new prime inherited a failure or retried through cooldown: %v", err)
 	}
 }
 

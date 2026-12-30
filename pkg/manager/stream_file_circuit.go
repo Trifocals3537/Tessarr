@@ -46,6 +46,12 @@ type streamFileCircuitOpenError struct {
 	retryAfter time.Duration
 }
 
+// NewStreamFileCircuitOpenError identifies a deferred read without replaying
+// an earlier failure against a range the provider has never seen.
+func NewStreamFileCircuitOpenError(retryAfter time.Duration) StreamError {
+	return StreamError{Err: streamFileCircuitOpenError{retryAfter: retryAfter}, Retryable: true}
+}
+
 func (e streamFileCircuitOpenError) Error() string {
 	if e.retryAfter <= 0 {
 		return "file provider circuit open"

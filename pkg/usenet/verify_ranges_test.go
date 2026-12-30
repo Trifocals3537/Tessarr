@@ -143,6 +143,7 @@ func TestRangeNNTPReaderHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IsCA: true, BasicConstraintsValid: true}
+	template.DNSNames = []string{"localhost"} // Backup provider on the same test listener.
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
@@ -161,6 +162,9 @@ func TestRangeNNTPReaderHelper(t *testing.T) {
 	defer listener.Close()
 	head := bytes.Repeat([]byte{0xab}, 716800)
 	copy(head, []byte{0x1a, 0x45, 0xdf, 0xa3})
+	const crcID = "checksum@fixture"
+	const backupID = "backup@fixture"
+	var backupRequests int
 	bodies := map[string][]byte{"head@fixture": head, "tail@fixture": bytes.Repeat([]byte{0xcd}, 700), "short@fixture": bytes.Repeat([]byte{0xef}, 398336), "garbage@fixture": bytes.Repeat([]byte{0xa0}, 716800)}
 	bodyAttempts := make(map[string]int)
 	var mu sync.Mutex
@@ -199,6 +203,11 @@ func TestRangeNNTPReaderHelper(t *testing.T) {
 					case "BODY":
 						mu.Lock()
 						bodyAttempts[id]++
+						backup := conn.(*tls.Conn).ConnectionState().ServerName == "localhost"
+						if backup {
+							backupRequests++
+						}
+						badChecksum := (id == crcID && bodyAttempts[id] == 1) || (id == backupID && !backup)
 						data := append([]byte(nil), bodies[id]...)
 						mu.Unlock()
 						if data == nil {
@@ -207,7 +216,11 @@ func TestRangeNNTPReaderHelper(t *testing.T) {
 						}
 						_ = p.PrintfLine("222 0 <%s> body follows", id)
 						w := p.DotWriter()
-						_, _ = w.Write(encodeRangeFixtureYenc(data))
+						body := encodeRangeFixtureYenc(data)
+						if badChecksum {
+							body = bytes.Replace(body, []byte("kkkk"), []byte("kkkl"), 1)
+						}
+						_, _ = w.Write(body)
 						_ = w.Close()
 					case "ARTICLE":
 						_ = p.PrintfLine("430 missing")
@@ -318,6 +331,79 @@ func TestRangeNNTPReaderHelper(t *testing.T) {
 			if attempts(i) != 1 {
 				t.Fatalf("article %d requested %d times", i, attempts(i))
 			}
+		}
+	})
+	t.Run("healthy backup overwrites staged corrupt bytes", func(t *testing.T) {
+		testCfg := cfg
+		testCfg.Usenet.Providers = []config.UsenetProvider{
+			cfg.Usenet.Providers[0],
+			{Host: "localhost", Port: port, SSL: true, MaxConnections: 1, Backup: true},
+		}
+		client, err := nntp.NewClient(&testCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := newMetadataTestUsenet(t)
+		u.nntp, u.maxConnections = client, 1
+		// More than one copy buffer, so corrupt bytes reach the staging
+		// slot before the checksum at the end of the article is verified.
+		const size = 160 << 10
+		want := bytes.Repeat([]byte("A"), size)
+		mu.Lock()
+		bodies[backupID] = want
+		mu.Unlock()
+		file := storage.NZBFile{NzbID: testNZBID, Name: "backup.bin", Size: size, Segments: []storage.NZBSegment{
+			{MessageID: backupID, Number: 1, Bytes: size, EndOffset: size - 1},
+		}}
+		if err := u.nzbStorage.AddNZB(&storage.NZB{ID: testNZBID, Name: "fixture", Files: []storage.NZBFile{file}}); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 2 {
+			var got bytes.Buffer
+			if err := u.Stream(t.Context(), testNZBID, file.Name, 0, size-1, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+				t.Fatalf("read %d: %d bytes, err = %v", i, got.Len(), err)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if bodyAttempts[backupID] != 2 || backupRequests != 1 {
+			t.Fatalf("expected one primary and one backup request, got %d total, %d backup", bodyAttempts[backupID], backupRequests)
+		}
+	})
+	t.Run("bad checksum never reaches a reader", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		u.failureNow = func() time.Time { return now }
+		u.failedFiles = xsync.NewMap[string, *failedFileState]()
+		u.maxConnections = 1
+		mu.Lock()
+		bodies[crcID] = []byte("AAAA")
+		mu.Unlock()
+		file := storage.NZBFile{NzbID: testNZBID, Name: "checksum.bin", Size: 4, Segments: []storage.NZBSegment{
+			{MessageID: crcID, Number: 1, Bytes: 4, EndOffset: 3},
+		}}
+		if err := u.nzbStorage.AddNZB(&storage.NZB{ID: testNZBID, Name: "fixture", Files: []storage.NZBFile{file}}); err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		err := u.Stream(t.Context(), testNZBID, file.Name, 0, 3, &got)
+		if nntp.ArticleUnavailableReasonOf(err) != nntp.ArticleInvalidPayload || got.Len() != 0 {
+			t.Fatalf("first read = %q, %v", got.Bytes(), err)
+		}
+		var deferred *customerror.DeferredArticleFailure
+		if err := u.EnsureStreamReady(t.Context(), testNZBID, file.Name); !errors.As(err, &deferred) {
+			t.Fatalf("checksum failure did not enter cooldown: %v", err)
+		}
+		now = now.Add(failedFileInitialBackoff)
+		if err := u.EnsureStreamReady(t.Context(), testNZBID, file.Name); err != nil {
+			t.Fatal(err)
+		}
+		if err := u.Stream(t.Context(), testNZBID, file.Name, 0, 3, &got); err != nil || got.String() != "AAAA" {
+			t.Fatalf("restored read = %q, %v", got.Bytes(), err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if bodyAttempts[crcID] != 2 {
+			t.Fatalf("got %d requests, want one failed fetch and one recovery probe", bodyAttempts[crcID])
 		}
 	})
 	t.Run("retained reader recovery", func(t *testing.T) {

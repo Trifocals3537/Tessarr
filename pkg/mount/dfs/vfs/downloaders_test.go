@@ -526,10 +526,50 @@ func TestDFSCooldownPreservesCachedBytesAndDefersOnlyMisses(t *testing.T) {
 	}
 }
 
+// Read both segments at once. The first is available, but the reader cannot
+// return any bytes until it has fetched the entire requested range.
+func missingSecondSegment(t *testing.T) error {
+	t.Helper()
+	pools := reader.NewPools(0)
+	defer pools.Close()
+	segments := []reader.SegmentMeta{
+		{Number: 1, Bytes: 4, StartOffset: 0, EndOffset: 3},
+		{Number: 2, Bytes: 4, StartOffset: 4, EndOffset: 7},
+	}
+	sr, err := reader.NewStreamingReader(t.Context(), &nntp.Client{}, segments,
+		reader.WithDiskPath(t.TempDir()), reader.WithPools(pools), reader.WithPrefetchAhead(0),
+		reader.WithRecoveredArticle(func(_ context.Context, seg reader.SegmentMeta, dst io.Writer) (bool, error) {
+			if seg.Number == 2 {
+				return false, &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430}
+			}
+			_, err := io.WriteString(dst, "good")
+			return true, err
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+	n, err := sr.ReadAt(make([]byte, 8), 0)
+	var failure *reader.SegmentReadFailure
+	if n != 0 || !errors.As(err, &failure) || failure.Offset != 4 {
+		t.Fatalf("expected a zero-byte read failing at offset 4, got n=%d err=%v", n, err)
+	}
+	return err
+}
+
 func TestDFSFailureOnlyReportsTheAttemptedRange(t *testing.T) {
+	t.Run("write cursor", func(t *testing.T) {
+		checkDFSFailureRange(t, &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430}, 0)
+	})
+	t.Run("wrapped later segment", func(t *testing.T) {
+		checkDFSFailureRange(t, customerror.NewArticleNotFoundError(missingSecondSegment(t)), 1)
+	})
+}
+
+func checkDFSFailureRange(t *testing.T, missing error, failedReader int) {
+	t.Helper()
 	item := newReadFailureItem(t, 8, 0)
 	dls := item.downloaders
-	missing := &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430}
 	dls.openStream = func(context.Context, int64, int64) (manager.StreamReader, error) {
 		return nil, missing
 	}
@@ -543,7 +583,7 @@ func TestDFSFailureOnlyReportsTheAttemptedRange(t *testing.T) {
 				return err
 			}
 		}
-		return dls.ensureDownloaderLocked(ranges.Range{Pos: 0, Size: 4}, true)
+		return dls.ensureDownloaderLocked(ranges.Range{Pos: 0, Size: 8}, true)
 	}
 	if err := start(); err != nil {
 		t.Fatal(err)
@@ -553,8 +593,10 @@ func TestDFSFailureOnlyReportsTheAttemptedRange(t *testing.T) {
 	for i, ch := range []chan error{first, second} {
 		select {
 		case err := <-ch:
-			if (i == 0 && !errors.Is(err, missing)) || (i == 1 && !manager.IsDeferredReadFailure(err)) {
-				t.Errorf("reader %d: %v", i, err)
+			if i == failedReader && !errors.Is(err, missing) {
+				t.Errorf("reader %d lost the article failure: %v", i, err)
+			} else if i != failedReader && !manager.IsDeferredReadFailure(err) {
+				t.Errorf("unaffected reader %d received a fresh failure: %v", i, err)
 			}
 		case <-ctx.Done():
 			t.Fatalf("reader %d still blocked", i)
@@ -576,7 +618,7 @@ func TestDFSRespectsTerminalSessionFailure(t *testing.T) {
 		{"missing file", link.ErrorCodeToLinkError("file_not_available")},
 		{"invalid map", storage.ErrInvalidNZBMap},
 		{"provider cooldown", manager.NewStreamFileCircuitOpenError(time.Minute)},
-		{"article cooldown", customerror.NewDeferredArticleNotFoundError(&nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430})},
+		{"article cooldown from another range", customerror.NewDeferredArticleNotFoundError(missingSecondSegment(t))},
 		{"exhausted timeout", &manager.StreamSessionExhaustedError{Err: context.DeadlineExceeded, Attempts: 3}},
 		{"exhausted read", &manager.StreamSessionExhaustedError{Err: io.ErrUnexpectedEOF, Attempts: 3}},
 	} {

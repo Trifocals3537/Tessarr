@@ -649,6 +649,14 @@ func (dls *Downloaders) newDownloaderLocked(r ranges.Range, priority, inspection
 		if dl.ctx.Err() == nil {
 			terminal = dls.finishAttemptLocked(n, err)
 		}
+		// A multi-segment read can fail before writing its healthy prefix.
+		// A cooldown may wrap an older failure from an unrelated range.
+		if terminal != nil {
+			var segment *reader.SegmentReadFailure
+			if errors.As(terminal, &segment) && !manager.IsDeferredReadFailure(terminal) {
+				offset = segment.Offset
+			}
+		}
 		// Release the slot before scheduling queued work. This makes
 		// active_downloads reflect the hard per-file scheduler bound even while
 		// this goroutine performs its final waiter notification.

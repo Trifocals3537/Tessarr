@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -57,7 +59,7 @@ func (h *EntryHealth) invalidateProbe() {
 }
 
 func addFailedRead(h *EntryHealth, f FailedReadRange) {
-	if f.InfoHash == "" || f.FileName == "" || f.Offset < 0 || f.Length <= 0 || f.Offset > int64(^uint64(0)>>1)-f.Length {
+	if !validFailedReadRange(f) {
 		h.FailedReadsIncomplete = true
 		return
 	}
@@ -65,10 +67,59 @@ func addFailedRead(h *EntryHealth, f FailedReadRange) {
 		return
 	}
 	if len(h.FailedReads) >= maxFailedReadRanges {
+		if compacted, ok := compactFailedReads(h.FailedReads, f); ok {
+			h.FailedReads = compacted
+			return
+		}
 		h.FailedReadsIncomplete = true
 		return
 	}
 	h.FailedReads = append(h.FailedReads, f)
+}
+
+// compactFailedReads tries to fit one more observation without dropping a
+// byte or joining different file generations. Only run at the capacity
+// boundary. Keep the existing evidence untouched if it still won't fit.
+func compactFailedReads(existing []FailedReadRange, incoming FailedReadRange) ([]FailedReadRange, bool) {
+	if len(existing) != maxFailedReadRanges {
+		return nil, false
+	}
+	all := append(slices.Clone(existing), incoming)
+	for _, r := range all {
+		if !validFailedReadRange(r) {
+			return nil, false
+		}
+	}
+	slices.SortFunc(all, func(a, b FailedReadRange) int {
+		return cmp.Or(strings.Compare(a.InfoHash, b.InfoHash), strings.Compare(a.FileName, b.FileName),
+			strings.Compare(a.FileID, b.FileID), cmp.Compare(a.Offset, b.Offset), cmp.Compare(b.Length, a.Length))
+	})
+	out := all[:0]
+	for _, r := range all {
+		if len(out) > 0 && r.FileID != "" {
+			prev := &out[len(out)-1]
+			if r.InfoHash == prev.InfoHash && r.FileName == prev.FileName && r.FileID == prev.FileID && r.Offset <= prev.Offset+prev.Length {
+				n := r.Offset + r.Length - prev.Offset
+				if n <= prev.Length {
+					continue
+				}
+				// Bound newly formed requests, even for a long run of adjacent reads.
+				if n <= 1<<20 {
+					prev.Length = n
+					continue
+				}
+			}
+		}
+		out = append(out, r)
+	}
+	if len(out) > maxFailedReadRanges {
+		return nil, false
+	}
+	return out, true
+}
+
+func validFailedReadRange(r FailedReadRange) bool {
+	return r.InfoHash != "" && r.FileName != "" && r.Offset >= 0 && r.Length > 0 && r.Offset <= math.MaxInt64-r.Length
 }
 
 func (s *Storage) RecordFailedRead(entryName string, protocol config.Protocol, reason string, failed FailedReadRange) error {

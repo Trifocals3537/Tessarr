@@ -16,6 +16,6 @@
     "daisyui": "^5.8.0",
     "postcss": "^8.5.25",
     "tailwindcss": "4.3.5",
-    "terser": "^5.51.2"
+    "terser": "^5.51.3"
   }
 }

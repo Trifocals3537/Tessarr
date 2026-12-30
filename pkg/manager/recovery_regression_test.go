@@ -229,6 +229,16 @@ func TestAcknowledgedRecoveryUsesActiveTransferLookupForEveryProvider(t *testing
 	}
 }
 
+type recoveryRefreshMount struct {
+	stubMountManager
+	refreshed atomic.Bool
+}
+
+func (m *recoveryRefreshMount) Refresh([]string) error {
+	m.refreshed.Store(true)
+	return nil
+}
+
 func TestCanceledSynchronousImportTransfersReservationToRecovery(t *testing.T) {
 	for _, acknowledged := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unknown ID", true: "acknowledged ID"}[acknowledged], func(t *testing.T) {
@@ -237,6 +247,8 @@ func TestCanceledSynchronousImportTransfersReservationToRecovery(t *testing.T) {
 			var creates atomic.Int32
 			provider := &submissionTestProvider{routingTestClient: &routingTestClient{cfg: config.Debrid{Name: "torbox"}}}
 			m, req := submissionTestManager(t, t.TempDir(), provider)
+			mount := &recoveryRefreshMount{}
+			m.mountManager = mount
 			m.processingEntries = xsync.NewMap[string, struct{}]()
 			m.Notifications = notifications.New(&config.Get().Notifications, zerolog.Nop())
 			m.downloader = &Downloader{manager: m, dest: m.config.DownloadFolder, logger: zerolog.Nop()}
@@ -281,6 +293,11 @@ func TestCanceledSynchronousImportTransfersReservationToRecovery(t *testing.T) {
 			}
 			close(release)
 			awaitAsyncAdmissionValue(t, done, "recovered completion")
+			// Queue completion alone can hide a panic in the entry update callback.
+			m.background.Wait()
+			if !mount.refreshed.Load() {
+				t.Fatal("recovered import did not refresh the mount")
+			}
 			entry, err := m.queue.GetTorrent(req.Magnet.InfoHash)
 			if err != nil || !entry.IsComplete || entry.LastError != "" {
 				t.Fatalf("recovery did not complete: %+v %v", entry, err)

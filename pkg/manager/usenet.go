@@ -173,7 +173,7 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 	if queueErr != nil {
 		preserveQueueState, queueStateErr = inspectFailedQueueAdd(entry, m.queue.GetTorrent)
 		if !preserveQueueState && newlyClaimed {
-			rollbackErr = rollbackUsenetEntryClaim(downloadRoot, entry)
+			rollbackErr = cleanupUsenetEntryDirectory(downloadRoot, entry, rollbackUsenetClaim)
 		}
 	}
 	usenetSubmissionMu.Unlock()

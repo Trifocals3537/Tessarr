@@ -226,7 +226,7 @@ type boundedProbeWriter struct{ remaining int64 }
 
 func isDefinitiveRangeFailure(err error) bool {
 	var deferredArticle *customerror.DeferredArticleFailure
-	if isDeferredReadFailure(err) || errors.As(err, &deferredArticle) {
+	if IsDeferredReadFailure(err) || errors.As(err, &deferredArticle) {
 		return false
 	}
 	return allReadFailureCauses(err, func(cause error) bool {

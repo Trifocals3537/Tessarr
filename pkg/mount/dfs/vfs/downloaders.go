@@ -15,6 +15,7 @@ import (
 	"github.com/Trifocals3537/tessarr/pkg/manager"
 	fuseconfig "github.com/Trifocals3537/tessarr/pkg/mount/dfs/config"
 	"github.com/Trifocals3537/tessarr/pkg/mount/dfs/vfs/ranges"
+	"github.com/Trifocals3537/tessarr/pkg/usenet/fs/reader"
 )
 
 const (
@@ -68,7 +69,7 @@ type Downloaders struct {
 	retries       int
 	// openStream is an internal seam for deterministic stream-session tests.
 	// Production uses Manager.OpenStreamUntrackedWithOptions.
-	openStream func(context.Context, int64) (manager.StreamReader, error)
+	openStream func(ctx context.Context, offset, endExclusive int64) (manager.StreamReader, error)
 	// runDownloader is an internal seam for deterministic scheduler tests. A
 	// nil value uses downloader.run in production.
 	runDownloader func(*downloader) (int64, error)
@@ -77,7 +78,6 @@ type Downloaders struct {
 	dls        []*downloader
 	waiters    []waiter
 	errorCount int
-	lastErr    error
 	closed     bool
 	// stopping is true while StopAll() is tearing down the current session.
 	// It blocks the idle-restart path from spinning up a fresh kicker before
@@ -105,9 +105,9 @@ type Downloaders struct {
 	lastActivity atomic.Int64  // Unix nano timestamp of last download activity
 	kickerDone   chan struct{} // Signals kicker goroutine has exited; a fresh channel per session
 
-	// Circuit breaker - blocks all requests when max errors reached
-	circuitOpen   atomic.Bool  // True when circuit is "open" (blocking all requests)
-	circuitOpenAt atomic.Int64 // Unix nano timestamp when circuit opened
+	// The circuit breaker blocks new downloads but leaves cached bytes readable.
+	circuitOpen  atomic.Bool
+	circuitUntil time.Time // guarded by mu
 }
 
 // ensureStreamTracked makes sure the active stream is registered when reads begin.
@@ -154,6 +154,7 @@ type downloader struct {
 	start     int64 // Starting offset
 	offset    int64 // Current offset
 	maxOffset int64 // How far to download
+	probe     bool  // Classification of the request that set maxOffset
 	skipped   int64 // Consecutive skipped bytes
 	stopped   bool
 	closed    bool
@@ -199,7 +200,7 @@ func NewDownloaders(ctx context.Context, mgr *manager.Manager, item *CacheItem, 
 		// streamID is populated lazily when the first read occurs.
 		streamID: "",
 	}
-	dls.openStream = func(streamCtx context.Context, offset int64) (manager.StreamReader, error) {
+	dls.openStream = func(streamCtx context.Context, offset, endExclusive int64) (manager.StreamReader, error) {
 		dls.mu.Lock()
 		streamID := dls.streamID
 		dls.mu.Unlock()
@@ -208,7 +209,7 @@ func NewDownloaders(ctx context.Context, mgr *manager.Manager, item *CacheItem, 
 			item.entry,
 			item.filename,
 			offset,
-			manager.StreamSessionOptions{MaxAttempts: retries},
+			manager.StreamSessionOptions{MaxAttempts: retries, EndExclusive: endExclusive},
 		)
 	}
 	dls.touchActivity() // Initialize activity timestamp
@@ -229,15 +230,6 @@ func (dls *Downloaders) Download(ctx context.Context, r ranges.Range) error {
 // downloader with no read-ahead extension so they are not starved behind bulk
 // sequential prefetch under high connection load.
 func (dls *Downloaders) DownloadWithPriority(ctx context.Context, r ranges.Range, priority bool) error {
-	// Circuit breaker: reject immediately if circuit is open
-	if dls.isCircuitOpen() {
-		lastErr := dls.getLastErr()
-		if lastErr == nil {
-			return errors.New("circuit breaker open, cooldown active")
-		}
-		return fmt.Errorf("circuit breaker open, cooldown active: last error: %w", lastErr)
-	}
-
 	dls.ensureStreamTracked()
 
 	// Update activity timestamp for idle detection
@@ -266,6 +258,22 @@ func (dls *Downloaders) DownloadWithPriority(ctx context.Context, r ranges.Range
 	if dls.closed {
 		dls.mu.Unlock()
 		return errors.New("downloaders closed")
+	}
+
+	// Check under the scheduler lock so a failure between admission and
+	// prefetch cannot reject cached data or replay a stale provider error.
+	if dls.circuitOpen.Load() {
+		remaining := time.Until(dls.circuitUntil)
+		if remaining > 0 {
+			cached := dls.item.HasRange(r)
+			dls.mu.Unlock()
+			if cached {
+				return nil
+			}
+			return manager.NewStreamFileCircuitOpenError(remaining)
+		}
+		dls.resetCircuitLocked()
+		dls.errorCount = 0
 	}
 
 	// Lazy restart: if we went idle, restart the kicker goroutine.
@@ -387,7 +395,8 @@ func (dls *Downloaders) DownloadWithRetry(ctx context.Context, r ranges.Range, p
 			return nil
 		}
 		var exhausted *manager.StreamSessionExhaustedError
-		if ctx.Err() != nil || dls.isCircuitOpen() || errors.As(err, &exhausted) || !customerror.IsRetriableError(err) {
+		if ctx.Err() != nil || dls.circuitOpen.Load() || errors.As(err, &exhausted) ||
+			customerror.IsDestinationWriteError(err) || manager.IsDeferredReadFailure(err) || !customerror.IsRetriableError(err) {
 			return err
 		}
 		select {
@@ -413,10 +422,12 @@ func (dls *Downloaders) removeWaiterLocked(errChan chan<- error) {
 	}
 }
 
-func (dls *Downloaders) getLastErr() error {
-	dls.mu.Lock()
-	defer dls.mu.Unlock()
-	return dls.lastErr
+// Limit a small NZB header or trailer read before DFS expands it into a
+// playback window. A follow-up read can extend the same downloader normally.
+func (dls *Downloaders) inspection(start, end int64) bool {
+	return end > start && end-start <= reader.ProbeSize &&
+		(start == 0 || end == dls.item.info.Size) &&
+		dls.item.entry != nil && dls.item.entry.IsNZB()
 }
 
 // ensureDownloaderLocked finds or creates a downloader for the range.
@@ -427,7 +438,10 @@ func (dls *Downloaders) ensureDownloaderLocked(r ranges.Range, priority bool) er
 	// Priority reads fetch only the missing bytes they actually need (no
 	// read-ahead extension) so they complete and release the connection fast.
 	// Bulk reads extend by read-ahead then clip to actual missing bytes.
-	if priority {
+	// FindMissing can turn a larger header probe into an apparently
+	// sequential read. Keep the original classification with its target.
+	inspection := dls.inspection(r.Pos, r.End())
+	if priority || inspection {
 		r = dls.item.FindMissing(r)
 	} else {
 		r = dls.extendAndFindMissingRangeLocked(r)
@@ -440,22 +454,11 @@ func (dls *Downloaders) ensureDownloaderLocked(r ranges.Range, priority bool) er
 		return nil
 	}
 
-	// Target end: download the full missing range
-	targetEnd := r.Pos + r.Size
-
-	// Check error count
-	if dls.errorCount >= maxErrorCount {
-		if dls.lastErr == nil {
-			return fmt.Errorf("too many errors (%d)", dls.errorCount)
-		}
-		return fmt.Errorf("too many errors (%d): last error: %w", dls.errorCount, dls.lastErr)
-	}
-
 	// Look for existing downloader in range
 	dls.removeClosed()
 	if dl := dls.findDownloaderForPosLocked(r.Pos); dl != nil {
 		// Extend existing downloader
-		dl.setMaxOffset(targetEnd)
+		dl.setMaxOffset(r.End(), inspection)
 		return nil
 	}
 
@@ -465,7 +468,7 @@ func (dls *Downloaders) ensureDownloaderLocked(r ranges.Range, priority bool) er
 	// worker exits and calls kickWaiters. We deliberately do not start the
 	// replacement here, which keeps the hard concurrency bound intact.
 	if dls.activeDownloaderCountLocked() < maxFileDownloaders {
-		return dls.newDownloaderLocked(r, targetEnd, priority)
+		return dls.newDownloaderLocked(r, priority, inspection)
 	}
 	if stale := dls.obsoleteDownloaderLocked(r.Pos, priority); stale != nil {
 		stale.stop()
@@ -584,11 +587,11 @@ func (dls *Downloaders) kickExistingDownloaderLocked(pos int64) {
 		return
 	}
 	_, offset := dl.getRange()
-	dl.setMaxOffset(offset) // kick without extending
+	dl.setMaxOffset(offset, false) // kick without extending
 }
 
 // newDownloaderLocked creates and starts a new downloader
-func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64, priority bool) error {
+func (dls *Downloaders) newDownloaderLocked(r ranges.Range, priority, inspection bool) error {
 	baseChunk := dls.chunkSize
 	if baseChunk <= 0 {
 		baseChunk = 4 * 1024 * 1024
@@ -612,7 +615,8 @@ func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64, pri
 		cancel:           dlCancel,
 		start:            r.Pos,
 		offset:           r.Pos,
-		maxOffset:        targetEnd,
+		maxOffset:        r.End(),
+		probe:            inspection,
 		baseChunkSize:    baseChunk,
 		currentChunkSize: baseChunk,
 		priority:         priority,
@@ -632,11 +636,26 @@ func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64, pri
 			run = func() (int64, error) { return dls.runDownloader(dl) }
 		}
 		n, err := run()
-		dl.close()
-		// Only count real errors. If dl.ctx was canceled (intentional stop/close),
-		// the error is not a network/server failure and must not trip the circuit breaker.
+		dl.closeStream()
+		// Retire the worker and notify its readers atomically. A concurrent
+		// kick must not start a replacement before we deliver a terminal error.
+		dls.mu.Lock()
+		defer dls.mu.Unlock()
+		dl.mu.Lock()
+		dl.closed = true
+		offset := dl.offset
+		dl.mu.Unlock()
+		var terminal error
 		if dl.ctx.Err() == nil {
-			dls.countErrors(n, err)
+			terminal = dls.finishAttemptLocked(n, err)
+		}
+		// A multi-segment read can fail before writing its healthy prefix.
+		// A cooldown may wrap an older failure from an unrelated range.
+		if terminal != nil {
+			var segment *reader.SegmentReadFailure
+			if errors.As(terminal, &segment) && !manager.IsDeferredReadFailure(terminal) {
+				offset = segment.Offset
+			}
 		}
 		// Release the slot before scheduling queued work. This makes
 		// active_downloads reflect the hard per-file scheduler bound even while
@@ -644,7 +663,7 @@ func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64, pri
 		if dls.item != nil && dls.item.cache != nil {
 			dls.item.cache.activeDownloads.Add(-1)
 		}
-		dls.kickWaiters()
+		dls.kickWaitersLocked(offset, terminal)
 	})
 
 	return nil
@@ -661,48 +680,46 @@ func (dls *Downloaders) removeClosed() {
 	dls.dls = newDls
 }
 
-// countErrors tracks errors and resets on success.
-// Context cancellation (intentional stop/close) is never counted — it must not
-// trip the circuit breaker, because the downloader was halted on purpose.
-func (dls *Downloaders) countErrors(n int64, err error) {
-	dls.mu.Lock()
-	defer dls.mu.Unlock()
-
-	if err == nil && n > 0 {
-		dls.errorCount = 0
-		dls.lastErr = nil
-		// Success resets circuit breaker
-		dls.resetCircuitLocked()
-		return
+// finishAttemptLocked returns the error to deliver to readers at the failed
+// offset. The caller has already excluded intentional worker cancellation.
+func (dls *Downloaders) finishAttemptLocked(n int64, err error) error {
+	if err == nil {
+		if n > 0 {
+			dls.errorCount = 0
+			dls.resetCircuitLocked()
+		}
+		return nil
 	}
-	if err != nil {
-		// Intentional stop/shutdown — not a real failure.
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return
-		}
-		dls.errorCount++
-		dls.lastErr = err
-		// Only a genuinely permanent provider failure (article missing, auth,
-		// payment/permission) fast-trips the breaker — retrying those 10× is
-		// pointless. Transient/ambiguous errors (timeout, stall, "stream
-		// produced no data", "exhausted retries") only increment, so the
-		// breaker requires SUSTAINED failure. This is what stops one bad
-		// moment under load from locking a file out of every ffprobe.
-		if nntp.IsArticleNotFoundError(err) || customerror.IsPermanentError(err) {
-			dls.errorCount = maxErrorCount
-		}
-		// Trip circuit breaker when max errors reached
-		if dls.errorCount >= maxErrorCount {
-			dls.openCircuitLocked()
-		}
+	if customerror.IsDestinationWriteError(err) || manager.IsDeferredReadFailure(err) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
+	dls.errorCount++
+	if nntp.IsArticleNotFoundError(err) || customerror.IsPermanentError(err) {
+		dls.errorCount = maxErrorCount
+	}
+	if dls.errorCount >= maxErrorCount {
+		dls.openCircuitLocked()
+		return err
+	}
+	// Replacing the worker would bypass a terminal decision from the stream
+	// (for example, an unavailable file or an invalid stored segment map).
+	// A later independent read can still try again.
+	var exhausted *manager.StreamSessionExhaustedError
+	if errors.As(err, &exhausted) || !customerror.IsRetriableError(err) {
+		return err
+	}
+	return nil
 }
 
 // kickWaiters checks all waiters and fulfills completed ones
 func (dls *Downloaders) kickWaiters() {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
+	dls.kickWaitersLocked(0, nil)
+}
 
+func (dls *Downloaders) kickWaitersLocked(failedOffset int64, failure error) {
 	if len(dls.waiters) == 0 {
 		return
 	}
@@ -719,9 +736,11 @@ func (dls *Downloaders) kickWaiters() {
 		if dls.item.HasRange(r) {
 			w.errChan <- nil // Fulfilled!
 			dls.finishWaiterLocked(w)
-		} else if circuitOpen || dls.errorCount >= maxErrorCount {
-			// Circuit is open or max errors reached - fail waiter without creating new downloaders
-			w.errChan <- dls.lastErr
+		} else if failure != nil && r.Pos <= failedOffset && failedOffset < r.End() {
+			w.errChan <- failure
+			dls.finishWaiterLocked(w)
+		} else if circuitOpen {
+			w.errChan <- manager.NewStreamFileCircuitOpenError(0)
 			dls.finishWaiterLocked(w)
 		} else {
 			remaining = append(remaining, w)
@@ -730,7 +749,7 @@ func (dls *Downloaders) kickWaiters() {
 	dls.waiters = remaining
 	// Spawn at most one missing downloader per kick. Re-ensuring for every
 	// waiter can create duplicate provider sessions for the same range under load.
-	if len(remaining) == 0 || circuitOpen || dls.errorCount >= maxErrorCount {
+	if len(remaining) == 0 || circuitOpen {
 		return
 	}
 	if dls.closed || dls.stopping {
@@ -753,7 +772,7 @@ func (dls *Downloaders) kickWaiters() {
 	dls.removeClosed()
 	for _, w := range remaining {
 		var missing ranges.Range
-		if w.priority {
+		if w.priority || dls.inspection(w.r.Pos, w.r.End()) {
 			missing = dls.item.FindMissing(w.r)
 		} else {
 			missing = dls.extendAndFindMissingRangeLocked(w.r)
@@ -828,41 +847,13 @@ func (dls *Downloaders) touchActivity() {
 	dls.lastActivity.Store(time.Now().UnixNano())
 }
 
-// isCircuitOpen returns true if the circuit breaker is open and cooldown hasn't expired
-func (dls *Downloaders) isCircuitOpen() bool {
-	if !dls.circuitOpen.Load() {
-		return false
-	}
-	// Check if cooldown has expired using raw nanoseconds (no allocation)
-	openedAt := dls.circuitOpenAt.Load()
-	if openedAt == 0 {
-		return false
-	}
-	if time.Now().UnixNano()-openedAt >= int64(circuitCooldownDuration) {
-		// Cooldown expired - reset circuit and clear error budget. Go through
-		// resetCircuitLocked so the cache-wide circuit_breakers gauge is
-		// decremented — the previous inline reset skipped that, leaking +1
-		// into the gauge on every cooldown expiry.
-		dls.mu.Lock()
-		openedAt = dls.circuitOpenAt.Load()
-		if openedAt != 0 && time.Now().UnixNano()-openedAt >= int64(circuitCooldownDuration) {
-			dls.resetCircuitLocked()
-			dls.errorCount = 0
-			dls.lastErr = nil
-		}
-		dls.mu.Unlock()
-		return false
-	}
-	return true
-}
-
 // openCircuitLocked trips the circuit breaker. Caller must hold dls.mu.
 func (dls *Downloaders) openCircuitLocked() {
 	if dls.circuitOpen.Load() {
 		return // Already open
 	}
 	dls.circuitOpen.Store(true)
-	dls.circuitOpenAt.Store(time.Now().UnixNano())
+	dls.circuitUntil = time.Now().Add(circuitCooldownDuration)
 	dls.item.cache.circuitBreakers.Add(1)
 }
 
@@ -872,7 +863,7 @@ func (dls *Downloaders) resetCircuitLocked() {
 		return // Already closed
 	}
 	dls.circuitOpen.Store(false)
-	dls.circuitOpenAt.Store(0)
+	dls.circuitUntil = time.Time{}
 	dls.item.cache.circuitBreakers.Add(-1)
 }
 
@@ -923,7 +914,6 @@ func (dls *Downloaders) checkIdleTimeout() bool {
 	// that would shrink the error budget and could immediately trip the circuit
 	// breaker the next time the user starts playback.
 	dls.errorCount = 0
-	dls.lastErr = nil
 	dls.resetCircuitLocked()
 
 	return true
@@ -987,7 +977,6 @@ func (dls *Downloaders) StopAll() {
 		// Reset error budget for the next session. Accumulated errors from
 		// the current session must not poison resumed playback.
 		dls.errorCount = 0
-		dls.lastErr = nil
 		dls.resetCircuitLocked()
 	}
 	dls.stopping = false
@@ -1068,7 +1057,7 @@ func (dls *Downloaders) startKicker() {
 func (dl *downloader) run() (totalBytes int64, err error) {
 	for {
 		// Single lock to get all state
-		start, targetEnd, chunkSize, fileSize, stopped := dl.getState()
+		start, targetEnd, chunkSize, fileSize, inspection, stopped := dl.getState()
 		if stopped || start >= fileSize {
 			return totalBytes, nil
 		}
@@ -1085,8 +1074,7 @@ func (dl *downloader) run() (totalBytes int64, err error) {
 			continue
 		}
 
-		// Calculate chunk boundaries
-		// Always download at least chunkSize to amortize cache bookkeeping.
+		// Download at least chunkSize to amortize cache bookkeeping.
 		chunkEnd := min(start+chunkSize, fileSize)
 
 		// Ensure we're downloading something meaningful
@@ -1094,11 +1082,11 @@ func (dl *downloader) run() (totalBytes int64, err error) {
 			continue
 		}
 
-		written, chunkErr := dl.downloadChunk(start, chunkEnd)
+		written, chunkErr := dl.downloadChunk(start, chunkEnd, targetEnd, inspection)
 		totalBytes += written
 
 		if chunkErr != nil {
-			if errors.Is(chunkErr, io.EOF) {
+			if errors.Is(chunkErr, io.EOF) && !customerror.IsDestinationWriteError(chunkErr) {
 				return totalBytes, nil
 			}
 			if dl.ctx.Err() != nil {
@@ -1110,7 +1098,7 @@ func (dl *downloader) run() (totalBytes int64, err error) {
 }
 
 // getState returns current download state with single lock acquisition
-func (dl *downloader) getState() (start, targetEnd, chunkSize, fileSize int64, stopped bool) {
+func (dl *downloader) getState() (start, targetEnd, chunkSize, fileSize int64, inspection, stopped bool) {
 	dl.mu.Lock()
 	defer dl.mu.Unlock()
 
@@ -1125,7 +1113,7 @@ func (dl *downloader) getState() (start, targetEnd, chunkSize, fileSize int64, s
 	fileSize = dl.dls.item.info.Size
 	targetEnd = min(dl.maxOffset, fileSize)
 
-	return dl.offset, targetEnd, chunkSize, fileSize, dl.stopped
+	return dl.offset, targetEnd, chunkSize, fileSize, dl.probe, dl.stopped
 }
 
 // waitForWork blocks until new work arrives or timeout
@@ -1154,9 +1142,13 @@ func (dl *downloader) waitForWork() bool {
 // downloadChunk downloads one adaptive cache chunk. Provider retries, exact
 // offset resume, and backoff are owned by the persistent stream session; DFS
 // must not multiply that budget with another outer retry loop.
-func (dl *downloader) downloadChunk(start, end int64) (int64, error) {
+func (dl *downloader) downloadChunk(start, end, targetEnd int64, inspection bool) (int64, error) {
+	// Leave the adaptive playback chunk size untouched by small inspections.
+	if dl.stream == nil && inspection && targetEnd-start <= reader.ProbeSize {
+		return dl.streamChunk(start, targetEnd, true)
+	}
 	chunkLen := end - start
-	written, err := dl.streamChunk(start, end)
+	written, err := dl.streamChunk(start, end, false)
 	if err == nil {
 		dl.adjustChunkSize(chunkLen, written, true)
 		return written, nil
@@ -1186,7 +1178,7 @@ func (dl *downloader) isActive() bool {
 	return active
 }
 
-func (dl *downloader) streamChunk(start, end int64) (int64, error) {
+func (dl *downloader) streamChunk(start, end int64, inspection bool) (int64, error) {
 	dl.mu.Lock()
 	if dl.stopped {
 		dl.mu.Unlock()
@@ -1220,7 +1212,14 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 		offset: missingRange.Pos,
 	}
 
-	stream, err := dl.streamAt(missingRange.Pos)
+	var endExclusive int64
+	if inspection {
+		endExclusive = missingRange.End()
+		// A concurrent follow-up can extend maxOffset before we go idle.
+		// Never seek the bounded session past its original end.
+		defer dl.closeStream()
+	}
+	stream, err := dl.streamAt(missingRange.Pos, endExclusive)
 	if err == nil {
 		_, err = io.CopyN(writer, stream, missingRange.Size)
 	}
@@ -1237,7 +1236,7 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 		if dl.ctx.Err() != nil {
 			return writer.written, dl.ctx.Err()
 		}
-		if errors.Is(err, io.EOF) && writer.offset < missingRange.End() {
+		if errors.Is(err, io.EOF) && !customerror.IsDestinationWriteError(err) && writer.offset < missingRange.End() {
 			err = io.ErrUnexpectedEOF
 		}
 		return writer.written, err
@@ -1268,12 +1267,17 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 	return writer.written, nil
 }
 
-func (dl *downloader) streamAt(offset int64) (manager.StreamReader, error) {
+func (dl *downloader) streamAt(offset, endExclusive int64) (manager.StreamReader, error) {
 	if dl.stream == nil {
 		if dl.dls.openStream == nil {
 			return nil, errors.New("DFS stream opener is not configured")
 		}
-		stream, err := dl.dls.openStream(dl.ctx, offset)
+		ctx := dl.ctx
+		if offset > 0 && endExclusive > 0 && endExclusive <= reader.ProbeSize {
+			// A cached prefix can make this look like playback to Usenet too.
+			ctx = reader.WithoutReadAhead(ctx)
+		}
+		stream, err := dl.dls.openStream(ctx, offset, endExclusive)
 		if err != nil {
 			return nil, err
 		}
@@ -1299,10 +1303,11 @@ func (dl *downloader) closeStream() {
 }
 
 // setMaxOffset extends the download range
-func (dl *downloader) setMaxOffset(max int64) {
+func (dl *downloader) setMaxOffset(max int64, inspection bool) {
 	dl.mu.Lock()
 	if max > dl.maxOffset {
 		dl.maxOffset = max
+		dl.probe = inspection
 	}
 	dl.mu.Unlock()
 
@@ -1360,14 +1365,6 @@ func (dl *downloader) stop() {
 	dl.cancel() // interrupt in-flight manager.Stream
 }
 
-// close marks the downloader as closed
-func (dl *downloader) close() {
-	dl.closeStream()
-	dl.mu.Lock()
-	dl.closed = true
-	dl.mu.Unlock()
-}
-
 // isClosed returns true if downloader is closed
 func (dl *downloader) isClosed() bool {
 	dl.mu.Lock()
@@ -1406,7 +1403,7 @@ func (w *cacheWriter) Write(p []byte) (int, error) {
 		// WriteAtNoOverwrite's legacy count is len(p), even on failure.
 		// Passing that count through lets io.CopyN hide an exact-length
 		// quota/cancellation error as success. No bytes were acknowledged.
-		return 0, err
+		return 0, customerror.NewDestinationWriteError(err)
 	}
 	w.dl.mu.Lock()
 	if skipped == n {

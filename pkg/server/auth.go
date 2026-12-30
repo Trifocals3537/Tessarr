@@ -2,7 +2,6 @@ package server
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -76,18 +75,7 @@ func (s *Server) isValidAPIToken(r *http.Request) bool {
 		return false
 	}
 
-	if token == "" {
-		return false
-	}
-
-	// GetReader auth config and check if token exists
-	auth := config.Get().GetAuth()
-	if auth == nil || auth.APIToken == "" {
-		return false
-	}
-
-	// Check if the provided token matches the configured token
-	return subtle.ConstantTimeCompare([]byte(token), []byte(auth.APIToken)) == 1
+	return config.Get().VerifyAPIToken(token)
 }
 
 // generateAPIToken creates a new random API token
@@ -101,8 +89,10 @@ func (s *Server) generateAPIToken() (string, error) {
 
 // refreshAPIToken generates a new API token and saves it
 func (s *Server) refreshAPIToken() (string, error) {
-	if config.Get().GetAuth() == nil {
-		return "", fmt.Errorf("authentication not configured")
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if s.restartPending {
+		return "", config.ErrRestartRequired
 	}
 
 	// Generate new token
@@ -111,8 +101,10 @@ func (s *Server) refreshAPIToken() (string, error) {
 		return "", err
 	}
 
-	_, err = config.Update(func(draft *config.Config) error {
-		if draft.Auth == nil {
+	// A pending cold change from another writer also prevents publication.
+	// Never return a new token until it is active.
+	_, err = config.UpdateLive(func(draft *config.Config) error {
+		if !draft.UseAuth || draft.Auth == nil {
 			return fmt.Errorf("authentication not configured")
 		}
 		draft.Auth.APIToken = token

@@ -5,7 +5,8 @@ import test from 'node:test';
 await import('../pkg/server/assets/js/nzb-admission.js');
 
 const template = readFileSync(new URL('../pkg/server/templates/stats.html', import.meta.url), 'utf8');
-assert.ok(template.includes('window.TessarrNZBAdmissions.update(stats.nzb_admission)'), 'Stats must use the tested renderer');
+const activity = readFileSync(new URL('../pkg/server/assets/js/activity.js', import.meta.url), 'utf8');
+assert.ok(activity.includes('window.TessarrNZBAdmissions.update(stats.nzb_admission)'), 'Stats must use the tested renderer');
 
 function view() {
     const elements = new Map();

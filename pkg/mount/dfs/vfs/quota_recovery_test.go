@@ -52,12 +52,14 @@ func TestQuotaAdmissionCancellationWhileCleanupOwnsLock(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	dls := &Downloaders{ctx: ctx, cancel: cancel, item: item}
-	dls.openStream = func(context.Context, int64) (manager.StreamReader, error) { return newDFSTestStream([]byte{2}, 0), nil }
+	dls.openStream = func(context.Context, int64, int64) (manager.StreamReader, error) {
+		return newDFSTestStream([]byte{2}, 0), nil
+	}
 	dl := schedulerTestDownloader(dls, 1, 2, false)
-	defer dl.close()
+	defer dl.closeStream()
 	c.cleanupMu.Lock()
 	done := make(chan error, 1)
-	go func() { _, err := dl.streamChunk(1, 2); done <- err }()
+	go func() { _, err := dl.streamChunk(1, 2, false); done <- err }()
 	waitQuotaAdmission(t, c)
 	cancel()
 	var err error
@@ -115,11 +117,11 @@ func TestSpaceReclaimedWhilePeriodicCleanupStillJoins(t *testing.T) {
 	idleDls := &Downloaders{parentCtx: t.Context(), ctx: session, cancel: cancel, item: idle}
 	idle.downloaders = idleDls
 	started, release := make(chan struct{}), make(chan struct{})
-	idleDls.openStream = func(ctx context.Context, off int64) (manager.StreamReader, error) {
+	idleDls.openStream = func(ctx context.Context, off, _ int64) (manager.StreamReader, error) {
 		return &quotaCleanupGateStream{dfsTestStream: newDFSTestStream(bytes.Repeat([]byte{1}, 7), off), ctx: ctx, started: started, release: release}, nil
 	}
 	idleDls.mu.Lock()
-	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 6, Size: 1}, 7, false); err != nil {
+	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 6, Size: 1}, false, false); err != nil {
 		t.Fatal(err)
 	}
 	dl := idleDls.dls[0]
@@ -131,7 +133,7 @@ func TestSpaceReclaimedWhilePeriodicCleanupStillJoins(t *testing.T) {
 	activeCtx, activeCancel := context.WithCancel(t.Context())
 	dls := &Downloaders{parentCtx: t.Context(), ctx: activeCtx, cancel: activeCancel, item: active, chunkSize: 1, readAheadSize: 1, retries: 1}
 	active.downloaders = dls
-	dls.openStream = func(context.Context, int64) (manager.StreamReader, error) {
+	dls.openStream = func(context.Context, int64, int64) (manager.StreamReader, error) {
 		return newDFSTestStream([]byte{3, 3, 9}, 2), nil
 	}
 	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
@@ -183,10 +185,12 @@ func TestCacheWriterPreservesQuotaError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	dls := &Downloaders{ctx: ctx, cancel: cancel, item: item}
-	dls.openStream = func(context.Context, int64) (manager.StreamReader, error) { return newDFSTestStream([]byte{2}, 0), nil }
+	dls.openStream = func(context.Context, int64, int64) (manager.StreamReader, error) {
+		return newDFSTestStream([]byte{2}, 0), nil
+	}
 	dl := schedulerTestDownloader(dls, 1, 2, false)
-	defer dl.close()
-	n, err := dl.streamChunk(1, 2)
+	defer dl.closeStream()
+	n, err := dl.streamChunk(1, 2, false)
 	t.Logf("streamChunk n=%d err=%v quota=%+v", n, err, c.quota.snapshot())
 	if n != 0 || !errors.Is(err, ErrCacheDiskLimit) {
 		t.Fatalf("quota error lost at real CopyN boundary: n=%d err=%v", n, err)
@@ -226,11 +230,11 @@ func testFullQuotaReaderDuringPeriodicCleanup(t *testing.T, cancelRead bool) {
 	idleDls := &Downloaders{parentCtx: parent, ctx: session, cancel: cancel, item: idle}
 	idle.downloaders = idleDls
 	started, release := make(chan struct{}), make(chan struct{})
-	idleDls.openStream = func(ctx context.Context, off int64) (manager.StreamReader, error) {
+	idleDls.openStream = func(ctx context.Context, off, _ int64) (manager.StreamReader, error) {
 		return &quotaCleanupGateStream{dfsTestStream: newDFSTestStream([]byte{1, 1, 2}, off), ctx: ctx, started: started, release: release}, nil
 	}
 	idleDls.mu.Lock()
-	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 2, Size: 1}, 3, false); err != nil {
+	if err := idleDls.newDownloaderLocked(ranges.Range{Pos: 2, Size: 1}, false, false); err != nil {
 		t.Fatal(err)
 	}
 	dl := idleDls.dls[0]
@@ -248,7 +252,7 @@ func testFullQuotaReaderDuringPeriodicCleanup(t *testing.T, cancelRead bool) {
 	dls := &Downloaders{parentCtx: parent, ctx: activeSession, cancel: activeCancel, item: active, chunkSize: 1, readAheadSize: 1, retries: 1}
 	active.downloaders = dls
 	sourceRead := make(chan struct{}, 1)
-	dls.openStream = func(ctx context.Context, off int64) (manager.StreamReader, error) {
+	dls.openStream = func(ctx context.Context, off, _ int64) (manager.StreamReader, error) {
 		select {
 		case sourceRead <- struct{}{}:
 		default:

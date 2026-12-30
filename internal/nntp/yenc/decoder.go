@@ -3,6 +3,7 @@ package yenc
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -30,6 +31,10 @@ type Metadata struct {
 // Set via YENC_PURE_GO=true environment variable.
 var UsePureGo = os.Getenv("YENC_PURE_GO") == "true"
 
+// ErrInvalidPayload identifies a defect in the article, independent of
+// transport errors or failures writing the decoded data.
+var ErrInvalidPayload = errors.New("invalid yEnc payload")
+
 // Decoder wraps an io.Reader that decodes yEnc-encoded data on the fly.
 // After reading, Meta contains the parsed yEnc header metadata.
 type Decoder struct {
@@ -37,16 +42,23 @@ type Decoder struct {
 	Meta DecoderMeta
 }
 
+// A socket EOF is never an NNTP article terminator. In particular, rapidyenc
+// otherwise treats it as the end of a standalone input and can report a
+// bad article (or even success) for a dropped connection.
+type nntpBody struct{ *bufio.Reader }
+
+func (b nntpBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 // AcquireNNTPDecoder consumes one dot-terminated article from the connection's
 // shared reader. Standalone yEnc input should use AcquireDecoder instead.
 func AcquireNNTPDecoder(r *bufio.Reader) *Decoder {
-	dec := AcquireDecoder(r)
-	if pure, ok := dec.Reader.(*pureGoYencDecoder); ok {
-		// Do not hide read-ahead for the next response in a private buffer.
-		pure.r = r
-		pure.nntp = true
-	}
-	return dec
+	return AcquireDecoder(nntpBody{r})
 }
 
 // DecoderMeta holds yEnc header metadata, matching the fields from rapidyenc.Meta.
@@ -87,11 +99,17 @@ type pureGoYencDecoder struct {
 }
 
 func newPureGoYencDecoder(r io.Reader, meta *DecoderMeta) *pureGoYencDecoder {
-	return &pureGoYencDecoder{
-		r:    bufio.NewReaderSize(r, 64*1024),
+	d := &pureGoYencDecoder{
 		meta: meta,
 		out:  make([]byte, 0, 8*1024),
 	}
+	if body, ok := r.(nntpBody); ok {
+		// Do not hide read-ahead for the next response in a private buffer.
+		d.r, d.nntp = body.Reader, true
+	} else {
+		d.r = bufio.NewReaderSize(r, 64*1024)
+	}
+	return d
 }
 
 func (d *pureGoYencDecoder) Read(p []byte) (int, error) {
@@ -207,7 +225,8 @@ func (d *pureGoYencDecoder) processLine(line []byte) (bool, error) {
 	if line[0] == '.' {
 		if len(line) == 1 {
 			if d.nntp && !d.sawEnd {
-				return false, io.ErrUnexpectedEOF
+				// The server completed the response without a yEnc trailer.
+				return false, fmt.Errorf("%w: %w", ErrInvalidPayload, io.ErrUnexpectedEOF)
 			}
 			return true, nil
 		}
@@ -231,10 +250,10 @@ func (d *pureGoYencDecoder) processLine(line []byte) (bool, error) {
 		expected := d.meta.PartSize
 		footerSize, err := parseYEndSize(line)
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("%w: %w", ErrInvalidPayload, err)
 		}
 		if footerSize != d.decodedBytes || (expected > 0 && expected != d.decodedBytes) {
-			return false, fmt.Errorf("yEnc decoded size does not match header/footer")
+			return false, fmt.Errorf("%w: decoded size does not match header/footer", ErrInvalidPayload)
 		}
 		d.meta.PartSize = footerSize
 		for field := range strings.FieldsSeq(string(line)) {
@@ -244,7 +263,7 @@ func (d *pureGoYencDecoder) processLine(line []byte) (bool, error) {
 			}
 			want, err := strconv.ParseUint(value, 16, 32)
 			if err != nil || uint32(want) != d.checksum {
-				return false, fmt.Errorf("yEnc CRC32 mismatch")
+				return false, fmt.Errorf("%w: CRC32 mismatch", ErrInvalidPayload)
 			}
 		}
 		d.sawEnd = true
@@ -273,7 +292,7 @@ func (d *pureGoYencDecoder) processLine(line []byte) (bool, error) {
 		d.out = append(d.out, b-42)
 	}
 	if escaped {
-		return false, fmt.Errorf("truncated yEnc escape")
+		return false, fmt.Errorf("%w: truncated escape", ErrInvalidPayload)
 	}
 	d.decodedBytes += int64(len(d.out))
 	d.checksum = crc32.Update(d.checksum, crc32.IEEETable, d.out)

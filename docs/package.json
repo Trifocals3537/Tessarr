@@ -17,6 +17,9 @@
   "overrides": {
     "devalue": "5.9.4",
     "postcss-nested": "7.0.2",
-    "vite": "8.1.6"
+    "svgo@4.1.0": {
+      "css-select": "7.0.0",
+      "css-what": "8.1.0"
+    }
   }
 }

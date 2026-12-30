@@ -10,6 +10,23 @@ import (
 	"syscall"
 )
 
+// A destination failure ends this read without invalidating the source.
+// Keep the cause for errors.Is without printing private filesystem paths.
+type destinationWriteError struct{ cause error }
+
+func (e *destinationWriteError) Error() string     { return "cache destination write failed" }
+func (e *destinationWriteError) Unwrap() error     { return e.cause }
+func (e *destinationWriteError) IsRetryable() bool { return false }
+
+func NewDestinationWriteError(cause error) error {
+	return &destinationWriteError{cause: cause}
+}
+
+func IsDestinationWriteError(err error) bool {
+	var dst *destinationWriteError
+	return errors.As(err, &dst)
+}
+
 type Error struct {
 	err            error
 	silent         bool

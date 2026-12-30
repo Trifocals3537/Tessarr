@@ -3,6 +3,8 @@
 package yenc
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"sync"
 
@@ -24,6 +26,10 @@ var rapidyencAdapterPool = sync.Pool{
 
 func (a *rapidyencAdapter) Read(p []byte) (int, error) {
 	n, err := a.dec.Read(p)
+	if err != nil && err != io.EOF && (errors.Is(err, rapidyenc.ErrCrcMismatch) ||
+		errors.Is(err, rapidyenc.ErrDataCorruption) || errors.Is(err, rapidyenc.ErrDataMissing)) {
+		err = fmt.Errorf("%w: %w", ErrInvalidPayload, err)
+	}
 	// Sync meta from rapidyenc after each read (headers parsed lazily)
 	m := a.dec.Meta
 	a.yencDec.Meta = DecoderMeta{

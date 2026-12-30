@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/Trifocals3537/tessarr/internal/customerror"
 	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 )
@@ -124,9 +125,11 @@ func DiagnoseStreamFailure(err error) StreamFailureDiagnostic {
 	switch {
 	case errors.Is(err, context.Canceled):
 		diagnostic.Class = "canceled"
+	case customerror.IsDestinationWriteError(err):
+		diagnostic.Class, diagnostic.Retryable = classifyTerminalReadFailure(err)
 	case errors.Is(err, context.DeadlineExceeded):
 		diagnostic.Class = "timeout"
-	case isDeferredReadFailure(err), errors.Is(err, storage.ErrInvalidNZBMap), nntp.IsArticleNotFoundError(err):
+	case IsDeferredReadFailure(err), errors.Is(err, storage.ErrInvalidNZBMap), nntp.IsArticleNotFoundError(err):
 		diagnostic.Class, diagnostic.Retryable = classifyTerminalReadFailure(err)
 		diagnostic.ArticleReason = readArticleFailureReason(err)
 	case errors.Is(err, io.ErrUnexpectedEOF):

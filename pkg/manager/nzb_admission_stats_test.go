@@ -17,6 +17,7 @@ import (
 
 	"github.com/Trifocals3537/tessarr/internal/config"
 	"github.com/Trifocals3537/tessarr/internal/nntp"
+	"github.com/Trifocals3537/tessarr/internal/testutil/nntptest"
 	"github.com/Trifocals3537/tessarr/internal/utils"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
 	"github.com/Trifocals3537/tessarr/pkg/usenet/parser"
@@ -164,7 +165,7 @@ func TestNZBRejectionCountersAreConcurrentAndSaturating(t *testing.T) {
 }
 
 func TestNZBAdmissionRecordsParseRejectionsBeforeQueue(t *testing.T) {
-	if runNZBRecoveryTLSChild(t) {
+	if nntptest.Isolate(t) {
 		return
 	}
 	for _, test := range []struct {
@@ -172,12 +173,12 @@ func TestNZBAdmissionRecordsParseRejectionsBeforeQueue(t *testing.T) {
 		stat          int
 		want          string
 	}{
-		{"missing articles", recoveryNameNZB, 430, "articles_unavailable"},
+		{"missing articles", nntptest.NZB, 430, "articles_unavailable"},
 		{"HTML with secrets", `<html>private-key Secret.Title article@private.invalid</html>`, 223, "invalid_nzb"},
 		{"malformed XML", `<nzb><file subject="Secret.Title">`, 223, "invalid_nzb"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			m := newNZBRecoveryNameTestManager(t, nzbRecoveryFixtureOptions{statCode: test.stat})
+			m := newNZBRecoveryNameTestManager(t, nntptest.Responses{StatCode: test.stat})
 			req := NewNZBRequest("Synthetic.nzb", m.config.DownloadFolder, []byte(test.content), m.arr.GetOrCreate("tv"), config.DownloadActionDownload, "", ImportTypeSABnzbd, true)
 			id, err := m.AddNewNZB(m.ctx, req)
 			if err == nil || id != "" {
@@ -203,7 +204,7 @@ func TestNZBAdmissionRecordsParseRejectionsBeforeQueue(t *testing.T) {
 }
 
 func TestNZBSuccessfulAdmissionDoesNotRecordRejection(t *testing.T) {
-	if runNZBRecoveryTLSChild(t) {
+	if nntptest.Isolate(t) {
 		return
 	}
 	m := newNZBRecoveryNameTestManager(t)
@@ -214,14 +215,14 @@ func TestNZBSuccessfulAdmissionDoesNotRecordRejection(t *testing.T) {
 }
 
 func TestNZBRedirectResponsesKeepInputClassification(t *testing.T) {
-	if runNZBRecoveryTLSChild(t) {
+	if nntptest.Isolate(t) {
 		return
 	}
 	for _, test := range []struct {
 		name, content string
 		accepted      bool
 	}{
-		{"valid generic binary", recoveryNameNZB, true},
+		{"valid generic binary", nntptest.NZB, true},
 		{"HTML with HTTP 200", `<html>Secret.Title private-key</html>`, false},
 		{"Newznab error XML", `<error code="100" description="private-key"/>`, false},
 	} {
@@ -260,10 +261,10 @@ func TestNZBRedirectResponsesKeepInputClassification(t *testing.T) {
 }
 
 func TestNZBObfuscatedAdmissionPreservesFailureKinds(t *testing.T) {
-	if runNZBRecoveryTLSChild(t) {
+	if nntptest.Isolate(t) {
 		return
 	}
-	obfuscated := strings.Replace(recoveryNameNZB, "payload.mkv", "opaque-subject", 1)
+	obfuscated := strings.Replace(nntptest.NZB, "payload.mkv", "opaque-subject", 1)
 	for _, test := range []struct {
 		name, content string
 		bodyCodes     map[string]int
@@ -274,7 +275,7 @@ func TestNZBObfuscatedAdmissionPreservesFailureKinds(t *testing.T) {
 		{"mixed", strings.Replace(obfuscated, "</nzb>", `<file poster="fixture" date="1" subject="&quot;second-opaque-subject&quot; yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="1024" number="1">second@recovery.invalid</segment></segments></file></nzb>`, 1), map[string]int{"payload@recovery.invalid": 481, "second@recovery.invalid": 430}, "mixed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			m := newNZBRecoveryNameTestManager(t, nzbRecoveryFixtureOptions{bodyCodes: test.bodyCodes})
+			m := newNZBRecoveryNameTestManager(t, nntptest.Responses{BodyCodes: test.bodyCodes})
 			req := NewNZBRequest("Synthetic.nzb", m.config.DownloadFolder, []byte(test.content), m.arr.GetOrCreate("tv"), config.DownloadActionDownload, "", ImportTypeSABnzbd, true)
 			id, err := m.AddNewNZB(m.ctx, req)
 			if err == nil || id != "" || err.Error() != "usenet parse failed: no valid file groups found in NZB" {

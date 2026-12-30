@@ -29,6 +29,9 @@ func newSABRouteTestServer(t *testing.T) (*SABnzbd, http.Handler) {
 		t.Fatal(err)
 	}
 
+	// DownloadFolder is a restart setting. Load the persisted fixture before
+	// the manager starts so live credential updates can take effect.
+	config.Reset()
 	mgr := manager.New()
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {
@@ -202,17 +205,16 @@ func testRouterAcceptsDeleteIdentifiersFromForm(
 		"ma_password": {"arr-token"},
 	}))
 
-	// Queue deletion is deliberately idempotent, so an unknown identifier is
-	// still successful. A form value that was ignored would instead take the
-	// empty-value path and return 400.
-	if response.Code != http.StatusOK {
+	// A missing ID is idempotent, but the torrent makes the entire selection
+	// invalid. A batch must never report partial success for that request.
+	if response.Code != http.StatusConflict {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
 	var got StatusResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if !got.Status || !strings.Contains(got.Error, "unsafe-entry") {
+	if got.Status || got.Error == "" {
 		t.Fatalf("response = %#v", got)
 	}
 }

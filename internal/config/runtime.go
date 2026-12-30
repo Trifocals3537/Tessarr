@@ -104,10 +104,38 @@ func cloneAuth(auth *Auth) *Auth {
 	return &clone
 }
 
+type updateMode int
+
+const (
+	allowRestart updateMode = iota
+	liveOnly
+	previewOnly
+)
+
+// ErrRestartRequired indicates a live-only update was rejected before persistence.
+var ErrRestartRequired = errors.New("configuration change requires a restart")
+
+// PreviewUpdate runs the same edit and normalization as Update on a private
+// draft. It never generates credentials, publishes a snapshot or writes files.
+func PreviewUpdate(edit func(*Config) error) (bool, error) {
+	result, err := update(edit, previewOnly)
+	return result.RestartRequired, err
+}
+
+// UpdateLive rejects a change that would restart the process, even if another
+// writer changed the configuration after a client's preview.
+func UpdateLive(edit func(*Config) error) (UpdateResult, error) {
+	return update(edit, liveOnly)
+}
+
 // Update applies edit to a private draft, persists the complete desired state,
 // and atomically publishes it when all changed fields are runtime-safe. The
 // callback must not retain or publish the draft pointer.
 func Update(edit func(*Config) error) (UpdateResult, error) {
+	return update(edit, allowRestart)
+}
+
+func update(edit func(*Config) error, mode updateMode) (UpdateResult, error) {
 	// Initialize outside updateMu; Get performs its own serialized first load.
 	Get()
 
@@ -131,6 +159,16 @@ func Update(edit func(*Config) error) (UpdateResult, error) {
 	if err := draft.setDefaultsForPath(GetMainPath(), false); err != nil {
 		return UpdateResult{}, err
 	}
+	if mode == previewOnly {
+		// Auth is live. Materializing a missing STRM signing identity is
+		// always a cold change. Compare the same cloned representation as Save.
+		normalized, err := Clone(draft)
+		if err != nil {
+			return UpdateResult{}, err
+		}
+		newIdentity := !draft.Strm.IsZero() && draft.Strm.Secret == ""
+		return UpdateResult{RestartRequired: newIdentity || current.RequiresRestart(normalized)}, nil
+	}
 	// Save materializes generated defaults. Do that before cloning the desired
 	// snapshot or hashing a restart transaction so the persisted document and
 	// the transaction always describe the same STRM signing identity.
@@ -148,6 +186,9 @@ func Update(edit func(*Config) error) (UpdateResult, error) {
 		return UpdateResult{}, err
 	}
 	restartRequired := current.RequiresRestart(published)
+	if restartRequired && mode == liveOnly {
+		return UpdateResult{}, ErrRestartRequired
+	}
 	var restartPrepared *restartPreparation
 	if restartRequired {
 		restartPrepared, err = prepareRestartTransaction(current, published)

@@ -8,6 +8,23 @@ import (
 
 const defaultPrefetchQueueDepth = 256
 
+// ProbeSize is the largest standalone inspection range that should fetch
+// only the articles needed to return the requested bytes.
+const ProbeSize = 64 << 10
+
+type noReadAheadKey struct{}
+
+// WithoutReadAhead suppresses speculative reads for this request only.
+// Unlike a recovery probe, it never reopens a failed article.
+func WithoutReadAhead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noReadAheadKey{}, true)
+}
+
+// ReadAheadDisabled reports an explicit inspection request from the caller.
+func ReadAheadDisabled(ctx context.Context) bool {
+	return ctx.Value(noReadAheadKey{}) != nil
+}
+
 // prefetchSession identifies one consumer of a shared StreamingReader. Each
 // HTTP/WebDAV stream receives its own session, so canceling or seeking one
 // consumer never discards another consumer's read-ahead hints.

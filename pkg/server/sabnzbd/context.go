@@ -2,7 +2,6 @@ package sabnzbd
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -16,7 +15,6 @@ import (
 type contextKey string
 
 const (
-	apiKeyKey   contextKey = "apikey"
 	modeKey     contextKey = "mode"
 	arrKey      contextKey = "arr"
 	categoryKey contextKey = "category"
@@ -112,22 +110,32 @@ func (s *SABnzbd) modeContext(next http.Handler) http.Handler {
 	})
 }
 
-// authContext creates a middleware that extracts the Arr host and token from the Authorization header
-// and adds it to the request context.
-// This is used to identify the Arr instance for the request.
-// Only a valid host and token will be added to the context/config. The rest are manual
+// authContext authenticates the bounded form parsed by categoryContext.
+// Keep the application token out of Arr credentials and download records.
 func (s *SABnzbd) authContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.FormValue("ma_username")
-		token := r.FormValue("ma_password")
-		category := getCategory(r.Context())
-		requireCredentials := httpsecurity.GETMutationNeedsCredentials(r) && isGETAction(r)
-		a, err := s.authenticate(category, host, token, requireCredentials)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
-			return
+		ctx := r.Context()
+		category := getCategory(ctx)
+		username, password := r.FormValue("ma_username"), r.FormValue("ma_password")
+		arrs := s.manager.Arr()
+		cfg := config.Get()
+		keys := r.Form["apikey"]
+		var a *arr.Arr
+		// Prefer the installation key and resolve routing by category. Clients
+		// with a placeholder key can still use their saved Arr or Tessarr login.
+		if len(keys) == 1 && !cfg.NeedsAuth() && cfg.VerifyAPIToken(keys[0]) {
+			a = arrs.GetOrCreate(category)
+		} else if matched := arrs.MatchCredentials(category, username, password); matched != nil {
+			a = matched
+		} else {
+			requireCredentials := cfg.UseAuth || (httpsecurity.GETMutationNeedsCredentials(r) && isGETAction(r))
+			if requireCredentials && !config.VerifyAuth(username, password) {
+				http.Error(w, "Invalid SABnzbd API Key or credentials", http.StatusUnauthorized)
+				return
+			}
+			a = arrs.GetOrCreate(category)
 		}
-		ctx := context.WithValue(r.Context(), arrKey, a)
+		ctx = context.WithValue(ctx, arrKey, a)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -145,16 +153,4 @@ func isGETAction(r *http.Request) bool {
 		// unauthenticated read policy.
 		return true
 	}
-}
-
-func (s *SABnzbd) authenticate(category, username, password string, requireCredentials bool) (*arr.Arr, error) {
-	cfg := config.Get()
-	arrStorage := s.manager.Arr()
-	if matched := arrStorage.MatchCredentials(category, username, password); matched != nil {
-		return matched, nil
-	}
-	if (cfg.UseAuth || requireCredentials) && !config.VerifyAuth(username, password) {
-		return nil, fmt.Errorf("unauthorized: invalid credentials")
-	}
-	return arrStorage.GetOrCreate(category), nil
 }

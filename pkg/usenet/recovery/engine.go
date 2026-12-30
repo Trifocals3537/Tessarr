@@ -17,6 +17,7 @@ import (
 	"github.com/Trifocals3537/tessarr/internal/nntp"
 	"github.com/Trifocals3537/tessarr/internal/par2"
 	"github.com/Trifocals3537/tessarr/pkg/storage"
+	"github.com/Trifocals3537/tessarr/pkg/usenet/parser"
 )
 
 const MaxSourceBytes = 16 << 20
@@ -234,7 +235,7 @@ func ValidateSource(source []byte, file storage.NZBFile) error {
 	if len(source) > MaxSourceBytes {
 		return ErrLimit
 	}
-	raw, err := nzbparser.Parse(bytes.NewReader(source))
+	raw, err := parser.ParseSource(source)
 	if err != nil {
 		return ErrUnsupported
 	}
@@ -334,7 +335,7 @@ func Run(ctx context.Context, target Target, host Host, store *Store, alreadyRea
 	if len(target.Source) == 0 || len(target.Source) > MaxSourceBytes || target.Generation != Generation(target.File) {
 		return ErrStale
 	}
-	raw, err := nzbparser.Parse(bytes.NewReader(target.Source))
+	raw, err := parser.ParseSource(target.Source)
 	if err != nil {
 		return ErrUnsupported
 	}

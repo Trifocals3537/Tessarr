@@ -1,6 +1,6 @@
 module github.com/Trifocals3537/tessarr
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/Tensai75/nzbparser v0.1.0
@@ -25,8 +25,8 @@ require (
 	github.com/winfsp/cgofuse v1.6.0
 	go.uber.org/ratelimit v0.3.1
 	go4.org v0.0.0-20200411211856-f5505b9728dd
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.62.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0

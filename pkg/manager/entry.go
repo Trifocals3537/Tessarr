@@ -31,27 +31,29 @@ type FileInfo struct {
 	content      []byte
 	parent       string
 	activeDebrid string
+	protocol     config.Protocol
 	canDelete    bool
 	byteRange    *[2]int64
 	infohash     string
 	sys          any // For caching fuse nodes
 }
 
-func (f *FileInfo) Name() string         { return f.name }
-func (f *FileInfo) Size() int64          { return f.size }
-func (f *FileInfo) Mode() os.FileMode    { return f.mode }
-func (f *FileInfo) ModTime() time.Time   { return f.modTime }
-func (f *FileInfo) IsDir() bool          { return f.isDir }
-func (f *FileInfo) Sys() any             { return f.sys }
-func (f *FileInfo) SetSys(v any)         { f.sys = v }
-func (f *FileInfo) Content() []byte      { return f.content }
-func (f *FileInfo) Parent() string       { return f.parent }
-func (f *FileInfo) ActiveDebrid() string { return f.activeDebrid }
-func (f *FileInfo) CanDelete() bool      { return f.canDelete }
-func (f *FileInfo) IsRemote() bool       { return len(f.content) == 0 }
-func (f *FileInfo) ByteRange() *[2]int64 { return f.byteRange }
-func (f *FileInfo) InfoHash() string     { return f.infohash }
-func (f *FileInfo) FileID() string       { return f.fileID }
+func (f *FileInfo) Name() string              { return f.name }
+func (f *FileInfo) Size() int64               { return f.size }
+func (f *FileInfo) Mode() os.FileMode         { return f.mode }
+func (f *FileInfo) ModTime() time.Time        { return f.modTime }
+func (f *FileInfo) IsDir() bool               { return f.isDir }
+func (f *FileInfo) Sys() any                  { return f.sys }
+func (f *FileInfo) SetSys(v any)              { f.sys = v }
+func (f *FileInfo) Content() []byte           { return f.content }
+func (f *FileInfo) Parent() string            { return f.parent }
+func (f *FileInfo) Protocol() config.Protocol { return f.protocol }
+func (f *FileInfo) ActiveDebrid() string      { return f.activeDebrid }
+func (f *FileInfo) CanDelete() bool           { return f.canDelete }
+func (f *FileInfo) IsRemote() bool            { return len(f.content) == 0 }
+func (f *FileInfo) ByteRange() *[2]int64      { return f.byteRange }
+func (f *FileInfo) InfoHash() string          { return f.infohash }
+func (f *FileInfo) FileID() string            { return f.fileID }
 
 // GetTorrentMountPath returns the full mount path for a torrent
 // Returns the path based on the new unified mount structure
@@ -223,6 +225,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 				modTime:      meta.AddedOn,
 				isDir:        true,
 				activeDebrid: meta.Provider,
+				protocol:     config.Protocol(meta.Protocol),
 				canDelete:    true,
 			})
 			return nil
@@ -248,6 +251,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 					modTime:      meta.AddedOn,
 					isDir:        true,
 					activeDebrid: meta.Provider,
+					protocol:     config.Protocol(meta.Protocol),
 					canDelete:    true,
 				})
 			}
@@ -274,6 +278,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 					modTime:      meta.AddedOn,
 					isDir:        true,
 					activeDebrid: meta.Provider,
+					protocol:     config.Protocol(meta.Protocol),
 					canDelete:    true,
 				})
 			}
@@ -300,6 +305,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 					modTime:      meta.AddedOn,
 					isDir:        true,
 					activeDebrid: meta.Provider,
+					protocol:     config.Protocol(meta.Protocol),
 					canDelete:    true,
 				})
 			}
@@ -332,6 +338,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 						modTime:      meta.AddedOn,
 						isDir:        true,
 						activeDebrid: meta.Provider,
+						protocol:     config.Protocol(meta.Protocol),
 						canDelete:    true,
 					})
 				}
@@ -359,6 +366,7 @@ func (m *Manager) getTorrentChildren(name string) (*FileInfo, []FileInfo) {
 	size := int64(0)
 	for _, file := range entry.Files {
 		infos = append(infos, FileInfo{
+			infohash:  file.InfoHash,
 			fileID:    file.ID,
 			name:      file.Name,
 			size:      file.Size,
@@ -551,6 +559,7 @@ func (m *Manager) getCustomFolderChildren(folder string) []FileInfo {
 				modTime:      meta.AddedOn,
 				isDir:        true,
 				activeDebrid: meta.Provider,
+				protocol:     config.Protocol(meta.Protocol),
 				canDelete:    true,
 			})
 		}

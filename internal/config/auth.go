@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"strings"
 
@@ -12,6 +13,17 @@ const (
 	MaxAuthPasswordBytes = 72
 	MaxAuthUsernameBytes = 128
 )
+
+// VerifyAPIToken checks the current installation token. GetAuth hides saved
+// credentials while authentication is disabled.
+func (c *Config) VerifyAPIToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	auth := c.GetAuth()
+	return auth != nil && auth.APIToken != "" &&
+		subtle.ConstantTimeCompare([]byte(token), []byte(auth.APIToken)) == 1
+}
 
 func VerifyAuth(username, password string) bool {
 	if username == "" {

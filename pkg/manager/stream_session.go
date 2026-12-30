@@ -36,6 +36,9 @@ type StreamReader interface {
 // StreamSessionOptions bounds one logical stream session. Zero values select
 // the production defaults. MaxAttempts includes the initial connection.
 type StreamSessionOptions struct {
+	// EndExclusive bounds an inspection session, including any retries.
+	// Zero keeps the normal open-ended playback session.
+	EndExclusive    int64
 	MaxAttempts     int
 	IdleTimeout     time.Duration
 	StallTimeout    time.Duration
@@ -186,13 +189,14 @@ func (s *streamSession) Read(p []byte) (int, error) {
 		s.metrics.reusedReads.Add(1)
 	}
 
+	var lastFailure error
 	for attempt := 0; ; attempt++ {
 		if err := s.ctx.Err(); err != nil {
 			return 0, err
 		}
 		if s.body == nil {
 			if err := s.connectLocked(); err != nil {
-				if recoveryErr := s.recoverLocked(err, attempt); recoveryErr != nil {
+				if recoveryErr := s.recoverLocked(err, attempt, &lastFailure); recoveryErr != nil {
 					return 0, recoveryErr
 				}
 				continue
@@ -228,13 +232,13 @@ func (s *streamSession) Read(p []byte) (int, error) {
 			err = fmt.Errorf("stream read stalled after %s: %w", s.stallTimeout, context.DeadlineExceeded)
 		case err == nil:
 			err = io.ErrNoProgress
-		case errors.Is(err, io.EOF):
+		case errors.Is(err, io.EOF) && !customerror.IsDestinationWriteError(err):
 			if s.pos >= s.size {
 				return 0, io.EOF
 			}
 			err = io.ErrUnexpectedEOF
 		}
-		if recoveryErr := s.recoverLocked(err, attempt); recoveryErr != nil {
+		if recoveryErr := s.recoverLocked(err, attempt, &lastFailure); recoveryErr != nil {
 			return 0, recoveryErr
 		}
 	}
@@ -257,11 +261,12 @@ func (s *streamSession) Prime() error {
 		return err
 	}
 
+	var lastFailure error
 	for attempt := 0; ; attempt++ {
 		if err := s.connectLocked(); err == nil {
 			s.armIdleLocked()
 			return nil
-		} else if recoveryErr := s.recoverLocked(err, attempt); recoveryErr != nil {
+		} else if recoveryErr := s.recoverLocked(err, attempt, &lastFailure); recoveryErr != nil {
 			return recoveryErr
 		}
 	}
@@ -371,11 +376,23 @@ func (s *streamSession) connectLocked() error {
 	return nil
 }
 
-func (s *streamSession) recoverLocked(err error, attempt int) error {
+func (s *streamSession) recoverLocked(err error, attempt int, lastFailure *error) error {
 	if contextErr := s.ctx.Err(); contextErr != nil {
 		return contextErr
 	}
-	if attempt >= s.maxResumes {
+	if customerror.IsDestinationWriteError(err) {
+		return err
+	}
+	// A provider rejection can open a circuit before the very next retry.
+	// Preserve the last actual observation only within this Read or Prime.
+	deferred := IsDeferredReadFailure(err)
+	if deferred {
+		if *lastFailure == nil {
+			return err
+		}
+		err = *lastFailure
+	}
+	if deferred || attempt >= s.maxResumes {
 		if s.metrics != nil {
 			s.metrics.recoveriesExhausted.Add(1)
 		}
@@ -389,6 +406,7 @@ func (s *streamSession) recoverLocked(err error, attempt int) error {
 	// Keep read, seek, and recovery state serialized. Close cancels s.ctx before
 	// taking this lock, so it can still interrupt a backoff immediately without
 	// allowing a concurrent seek to change this read's resume offset.
+	*lastFailure = err
 	started := time.Now()
 	if s.metrics != nil {
 		s.metrics.recoveryAttempts.Add(1)
@@ -614,11 +632,18 @@ func (m *Manager) openStreamUntracked(
 		return nil, fmt.Errorf("file %s has invalid size %d", filename, file.Size)
 	}
 
-	session, err := newStreamSessionWithOptions(ctx, file.Size, offset, func(
+	end := file.Size
+	if options.EndExclusive != 0 {
+		if options.EndExclusive <= offset || options.EndExclusive > file.Size {
+			return nil, fmt.Errorf("invalid stream end %d for offset %d and size %d", options.EndExclusive, offset, file.Size)
+		}
+		end = options.EndExclusive
+	}
+	session, err := newStreamSessionWithOptions(ctx, end, offset, func(
 		bodyCtx context.Context,
 		start int64,
 	) (io.ReadCloser, error) {
-		return m.openManagerStreamBody(bodyCtx, entry, filename, start, file.Size, client)
+		return m.openManagerStreamBody(bodyCtx, entry, filename, start, end, client)
 	}, nil, options)
 	if err != nil {
 		return nil, err
@@ -657,7 +682,7 @@ func (m *Manager) openManagerStreamBody(
 	if err != nil || n != 1 {
 		cancel()
 		_ = reader.Close()
-		if err == nil || errors.Is(err, io.EOF) {
+		if err == nil || (errors.Is(err, io.EOF) && !customerror.IsDestinationWriteError(err)) {
 			err = io.ErrUnexpectedEOF
 		}
 		return nil, fmt.Errorf("stream body failed before first byte: %w", err)

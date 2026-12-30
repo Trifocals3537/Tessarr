@@ -17,6 +17,24 @@ Arrs send NZB files to Tessarr's `/sabnzbd/api` endpoint. Tessarr:
 
 ## Configuration in Arrs
 
+For new connections to trusted clients, use **API Key**. Enable authentication
+in Tessarr and configure a Usenet provider. Existing username and password
+connections can keep their settings.
+
+Under **Settings → Access → Current Token**, **Configured (hidden)** means
+you already have a token. Use your saved copy. Administrators can also retrieve
+the `api_token` value from Tessarr's private `auth.json`. Keep the file private.
+**Refresh token** immediately replaces the current key. If you choose to
+rotate it, copy the new key before leaving the page and update every client
+that uses it.
+
+:::caution[Protect the token]
+This token also grants access to Tessarr's management API. Categories organize
+jobs and provide no credential isolation. SABnzbd clients can send the key in
+the URL. Use a private connection or HTTPS and redact query strings from proxy
+and access logs.
+:::
+
 ### Sonarr/Radarr
 
 **Settings** → **Download Clients** → **+** → **Sabnzbd**
@@ -27,7 +45,7 @@ Arrs send NZB files to Tessarr's `/sabnzbd/api` endpoint. Tessarr:
 	height={sabnzbdImage.height}
 	alt="Sabnzbd download client setup in Arr"
 />
-*Screenshot: Sabnzbd download client setup.*
+*The screenshot shows the older username and password setup.*
 
 | Field | Value |
 |-------|-------|
@@ -35,13 +53,34 @@ Arrs send NZB files to Tessarr's `/sabnzbd/api` endpoint. Tessarr:
 | **Host** | `tessarr` (or IP) |
 | **Port** | `8282` |
 | **URL Base** | `/sabnzbd` |
-| **Username** | Arr's host(`http://sonarr:8989`) |
-| **Password** | Arr's token(gotten from Arr's General -> Token) |
+| **API Key** | Tessarr's current token (recommended) |
+| **Username / Password** | Leave blank when using the API key |
 | **Category** | `sonarr` / `radarr` |
 
 Click **Test** → **Save**
 
+### HolyArrs and other API key clients
+
+1. In HolyArrs, add a **SABnzbd** downloader. Use Tessarr's address with the `/sabnzbd` suffix, for example `http://tessarr:8282/sabnzbd` on a private container network. Include any configured Tessarr URL base before that suffix. HolyArrs appends `/api`.
+2. Paste Tessarr's current token into **API Key**. Leave username and password blank if shown.
+3. Choose a category already listed by Tessarr, such as `remote-tv`. Test the connection, then verify one NZB through import and playback before enabling automatic cleanup.
+
+### Existing username and password connections
+
+Tessarr still accepts a configured Arr's URL as **Username** and that Arr's
+API key as **Password**, or your Tessarr username and password. Clients that
+require a placeholder in **API Key** can keep it with these credentials.
+
+A valid Tessarr API key takes precedence when both methods are supplied.
+Tessarr then applies the settings of the Arr matching the category.
+A category without a matching Arr uses the usual manual download settings.
+Check the category before switching an existing client to key authentication.
+
 ## API Endpoints
+
+With authentication enabled, the SABnzbd endpoint accepts a single `apikey`
+in the query string or POST form, including multipart uploads. Other Tessarr
+API endpoints still require their normal authentication.
 
 Tessarr implements these Sabnzbd API endpoints:
 
@@ -51,7 +90,23 @@ Tessarr implements these Sabnzbd API endpoints:
 | `/sabnzbd/api?mode=queue` | Get queue status |
 | `/sabnzbd/api?mode=history` | Get download history |
 | `/sabnzbd/api?mode=config` | Get configuration |
-| `/sabnzbd/api?mode=delete` | Remove from queue |
+| `/sabnzbd/api?mode=queue&name=delete` | Remove a queue entry by ID |
+| `/sabnzbd/api?mode=history&name=delete` | Remove a history entry by ID |
+
+### Removing jobs
+
+Pass one NZB ID in `value`. The category is optional for a single ID. For a
+comma-separated list (up to 64 KiB) or `value=failed`, supply one category
+using `cat` or `category`. This applies to both authentication methods.
+Tessarr checks the list before removing jobs. Conflicting categories, torrents
+and jobs from another category cause the request to fail. Repeating removal
+of a missing ID is safe.
+
+Omit `del_files` or set `del_files=0` to keep downloaded files and symlinks.
+Tessarr clears its private queued NZB and releases an empty directory it owns
+so a failed job can be retried under the same name. Only `del_files=1` requests
+removal of the owned download directory. Before enabling file cleanup, verify
+that permanent library links resolve independently of this directory.
 
 ## Pause and Priority Limitations
 

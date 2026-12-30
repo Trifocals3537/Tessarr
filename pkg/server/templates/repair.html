@@ -1,381 +1,190 @@
 {{ define "repair" }}
-<div class="space-y-6">
-    {{ if .SetupError }}
-    <div role="alert" class="alert alert-warning">
-        <i class="bi bi-exclamation-triangle text-xl"></i>
-        <div>
-            <h3 class="font-bold">Configuration Required</h3>
-            <div class="text-sm">Your configuration is incomplete ({{ .SetupError }}). Please complete the setup in the
-                <a href="{{.URLBase}}settings" class="link link-hover font-semibold">Settings page</a>.
+<section class="workflow repair">
+    {{if .SetupError}}
+    <div class="work-note warn" role="alert">{{.SetupError}} <a href="{{.URLBase}}settings">Review settings</a></div>
+    {{end}}
+    <nav class="work-tabs" aria-label="Repair tools" id="repairTools">
+        <a href="#attention" aria-controls="attentionPanel">Needs attention <span class="app-count" id="brokenCountBadge" hidden></span></a>
+        <a href="#history" aria-controls="historyPanel">Run history</a>
+        <a href="#par2" aria-controls="par2Panel">PAR2 recovery</a>
+        <a href="#cleanup" aria-controls="cleanupPanel">Cleanup</a>
+    </nav>
+    <p role="status" class="work-note" id="repairFeedback" hidden></p>
+    <section id="activeRunPanel" class="work-panel" hidden>
+        <div class="work-between">
+            <h2 id="activeRunStage">Check in progress</h2>
+            <button class="app-button work-danger" id="stopRunBtn" type="button">Stop run</button>
+        </div>
+        <p id="activeRunStarted" class="work-muted"></p>
+        <div id="activeRunStats" class="repair-metrics"></div>
+    </section>
+    <section id="attentionPanel" class="work-stack">
+        <div class="work-between">
+            <h2 id="issueTitle">Broken entries</h2>
+            <div class="app-actions">
+                <button class="app-button" id="refreshBrokenBtn" type="button"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Refresh</button>
+                <button class="app-button" id="runNowBtn" type="button"><i class="bi bi-search" aria-hidden="true"></i>Run checks</button>
             </div>
         </div>
-    </div>
-    {{ end }}
-
-    <section id="par2Panel" class="card bg-base-100 shadow-xl" aria-labelledby="par2Title">
-        <div class="card-body">
-            <h2 id="par2Title" class="card-title">Recover missing Usenet data (PAR2)</h2>
-            <p class="text-sm opacity-70">Manually recover an existing plain-file NZB using its recovery data. A repair may read the whole release. One repair runs at a time and pauses between articles while playback is active.</p>
-            <form id="par2Form" class="space-y-3 min-w-0 max-w-3xl">
-                <label class="flex min-w-0 flex-col gap-1"><span class="text-sm">Find an NZB by name</span><input id="par2Search" class="input input-bordered w-full" type="search" minlength="2" maxlength="128" autocomplete="off"></label>
-                <div class="flex flex-wrap gap-2"><button id="par2SearchBtn" type="button" class="btn btn-outline btn-sm">Find files</button><button id="par2MoreBtn" type="button" class="btn btn-outline btn-sm hidden">Continue search</button></div>
-                <label class="flex min-w-0 flex-col gap-1"><span class="text-sm">Existing plain file</span><select id="par2Target" class="select select-bordered w-full" required><option value="">Find and select a file</option></select></label>
-                <label class="flex min-w-0 flex-col gap-1"><span class="text-sm">Original NZB (needed for the first repair)</span><input id="par2Source" class="file-input file-input-bordered w-full" type="file" accept=".nzb,application/x-nzb,application/xml,text/xml"><span class="text-xs opacity-70">Use the original NZB for the selected file, up to 16 MiB. A verified local copy is kept for restart recovery and future retries.</span></label>
-                <button id="par2StartBtn" type="submit" class="btn btn-primary btn-sm">Start recovery</button>
-            </form>
-            <div class="flex flex-wrap items-center justify-between gap-2"><p id="par2Status" class="text-sm" role="status" aria-live="polite">Loading recovery status…</p><button id="par2RefreshBtn" type="button" class="btn btn-outline btn-sm">Refresh status</button></div>
-            <div id="par2Jobs" class="space-y-3"></div>
+        <p id="attentionNotice" role="status" class="work-note" hidden></p>
+        <div id="brokenList" class="work-list"><div class="work-empty" role="status">Loading entry checks…</div></div>
+        <div class="work-between" id="brokenFooter" hidden>
+            <span class="work-muted" id="brokenPaginationInfo"></span>
+            <nav id="brokenPaginationControls" class="app-actions" aria-label="Broken entries" hidden>
+                <button type="button" class="app-button" id="previousBroken">Previous</button>
+                <button type="button" class="app-button" id="nextBroken">Next</button>
+            </nav>
+            <button class="work-link" id="fixBrokenBtn" type="button" hidden>Review replacements</button>
+        </div>
+        <div class="work-between work-muted">
+            <p id="repairStatusLine">Loading schedule…</p>
+            <a href="#history" class="work-link">View run history <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+        </div>
+        <details id="repairOverview" class="work-panel">
+            <summary>Library health</summary>
+            <div id="healthCountsGrid" class="repair-metrics"></div>
+        </details>
+    </section>
+    <section id="historyPanel" class="work-stack" hidden>
+        <div class="work-between">
+            <h2>Run history</h2>
+            <div class="app-actions">
+                <button class="app-button" id="refreshHistoryBtn" type="button">Refresh</button>
+                <button class="app-button work-danger" id="clearHistoryBtn" type="button">Clear history</button>
+            </div>
+        </div>
+        <div id="runList" class="work-list"></div>
+    </section>
+    <section id="par2Panel" class="work-stack" hidden>
+        <div class="work-between">
+            <h2>Recover Usenet files</h2>
+            <button id="par2RefreshBtn" type="button" class="app-button">Refresh jobs</button>
+        </div>
+        <form id="par2Form" class="work-panel">
+            <p class="work-muted">Use PAR2 recovery data to repair an existing plain file. One job can run at a time.</p>
+            <div class="work-field">
+                <label for="par2Search">Find an NZB by name</label>
+                <div class="repair-search">
+                    <input id="par2Search" type="search" placeholder="At least two characters" autocomplete="off">
+                    <button id="par2SearchBtn" type="button" class="app-button">Search</button>
+                    <button id="par2MoreBtn" type="button" class="app-button hidden">More results</button>
+                </div>
+            </div>
+            <div class="work-field">
+                <label for="par2Target">Existing file</label>
+                <select id="par2Target"><option value="">Search to choose a file</option></select>
+            </div>
+            <div class="work-field">
+                <label for="par2Source">Original NZB</label>
+                <input id="par2Source" type="file" accept=".nzb,application/x-nzb,application/xml,text/xml">
+                <p class="work-muted">Required for the first recovery, up to 16 MiB. Tessarr keeps a verified local copy for retries and restarts.</p>
+            </div>
+            <div class="work-between">
+                <p id="par2Status" class="work-muted" role="status">Find a file to review recovery.</p>
+                <button id="par2StartBtn" type="submit" class="app-button app-primary">Review recovery</button>
+            </div>
+        </form>
+        <h3>Recovery jobs</h3>
+        <div id="par2Jobs" class="work-list"></div>
+    </section>
+    <section id="cleanupPanel" class="work-stack" hidden>
+        <div class="work-between">
+            <h2>Cleanup recovery</h2>
+            <button id="refreshCleanupBtn" class="app-button" type="button">Refresh</button>
+        </div>
+        <p id="cleanupStatus" class="work-muted" role="status">Loading cleanup work…</p>
+        <div id="cleanupWorkList" class="work-list"></div>
+        <details class="work-panel">
+            <summary>Recent cleanup checkpoints</summary>
+            <div id="cleanupHistory" class="work-muted work-stack"></div>
+        </details>
+        <div class="work-panel">
+            <div class="work-between">
+                <h3>Saved health checks</h3>
+                <button class="app-button work-danger" id="clearStateBtn" type="button">Clear check results</button>
+            </div>
+            <p class="work-muted">Reset local check results by status. Files, provider copies and run history stay in place.</p>
         </div>
     </section>
-    <section class="card bg-base-100 shadow-xl" aria-labelledby="cleanupTitle">
-        <div class="card-body">
-            <div class="flex items-center justify-between gap-3">
-                <h2 id="cleanupTitle" class="card-title">Cleanup recovery</h2>
-                <button id="refreshCleanupBtn" class="btn btn-outline btn-sm">Refresh</button>
-            </div>
-            <p class="text-sm opacity-70">Interrupted cleanup resumes safely. Review blocked work here. Reconciliation checks provider absence and only removes verified empty staging folders or already absent outputs.</p>
-            <p id="cleanupStatus" class="text-sm" role="status">Loading cleanup work…</p>
-            <div id="cleanupWorkList" class="space-y-3"></div>
-            <details class="mt-2"><summary>Recent cleanup checkpoints</summary><div id="cleanupHistory" class="text-sm space-y-2 mt-2"></div></details>
-        </div>
-    </section>
-    <!-- Status strip -->
-    <div class="card bg-base-100 shadow-xl">
-        <div class="card-body">
-            <div class="flex flex-col lg:flex-row gap-4 lg:items-center lg:justify-between">
-                <div>
-                    <h2 class="card-title text-2xl">
-                        <i class="bi bi-heart-pulse mr-2 text-primary"></i>Health Checker
-                    </h2>
-                    <p class="text-sm opacity-70 mt-1" id="repairStatusLine">Loading…</p>
-                    <p class="text-xs opacity-60 mt-1">
-                        Configure repair in
-                        <a href="{{.URLBase}}settings#repair" class="link link-hover font-medium">Settings → Repair</a>.
-                    </p>
-                </div>
-                <div class="flex flex-wrap gap-2">
-                    <button id="runNowBtn" class="btn btn-primary btn-sm">
-                        <i class="bi bi-play-fill mr-1"></i>Run
-                    </button>
-                    <button id="viewBrokenBtn" class="btn btn-outline btn-sm"
-                            title="See broken entries and their files">
-                        <i class="bi bi-bug mr-1"></i>View broken
-                        <span id="brokenCountBadge" class="badge badge-error badge-sm ml-1 hidden">0</span>
-                    </button>
-                    <button id="fixBrokenBtn" class="btn btn-error btn-outline btn-sm"
-                            title="Trigger Arr delete + re-search on currently broken entries">
-                        <i class="bi bi-bandaid mr-1"></i>Fix broken
-                    </button>
-                    <button id="clearStateBtn" class="btn btn-warning btn-outline btn-sm"
-                            title="Clear persisted repair state locally">
-                        <i class="bi bi-eraser mr-1"></i>Clear State
-                    </button>
-                    <button id="stopRunBtn" class="btn btn-warning btn-sm" disabled>
-                        <i class="bi bi-stop-fill mr-1"></i>Stop
-                    </button>
-                </div>
-            </div>
 
-            <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3 mt-4" id="healthCountsGrid">
-                <!-- filled by JS -->
+    <dialog id="runRepairModal" class="work-dialog" aria-labelledby="runTitle">
+        <form id="runRepairForm" class="work-stack">
+            <h2 id="runTitle">Run checks</h2>
+            <div class="work-field">
+                <label for="checkScope">Scope</label>
+                <select id="checkScope">
+                    <option value="library">Library check</option>
+                    <option value="media">One movie or series</option>
+                </select>
             </div>
-
-            <div id="activeRunPanel" class="mt-4 hidden bg-base-200/60 rounded-lg p-4">
-                <div class="flex flex-col gap-3 mb-3">
-                    <div class="flex flex-wrap items-center gap-2">
-                        <div class="font-medium">
-                            <i class="bi bi-arrow-repeat animate-spin mr-1"></i>
-                            Sweep in progress
-                        </div>
-                        <span class="badge badge-ghost" id="activeRunStage">-</span>
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <div class="bg-base-100/70 rounded-lg px-3 py-2">
-                            <div class="text-[10px] uppercase tracking-wide opacity-60">Run ID</div>
-                            <div class="font-mono text-xs break-all mt-1" id="activeRunIdText">-</div>
-                        </div>
-                        <div class="bg-base-100/70 rounded-lg px-3 py-2">
-                            <div class="text-[10px] uppercase tracking-wide opacity-60">Started</div>
-                            <div class="text-xs mt-1" id="activeRunStarted">-</div>
-                        </div>
-                    </div>
-                </div>
-                <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-sm" id="activeRunStats">
-                    <!-- filled by JS -->
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Targeted recheck (by Arr media id) -->
-    <div class="card bg-base-100 shadow-xl">
-        <div class="card-body">
-            <h3 class="card-title text-xl">
-                <i class="bi bi-bullseye mr-2 text-primary"></i>Recheck a specific media
-            </h3>
-            <p class="text-sm opacity-70 mt-1">
-                Targeted one-off check by Arr media id (Sonarr series id, Radarr movie id, tvdb / tmdb id).
-                Useful when something failed to play and you only want to re-verify that one show or movie.
-            </p>
-
-            <form id="recheckMediaForm" class="grid grid-cols-1 md:grid-cols-12 gap-3 mt-4 items-end">
-                <div class="form-control md:col-span-3">
-                    <label class="label py-1" for="recheckArr">
-                        <span class="label-text font-medium">Arr <span class="opacity-60 font-normal">(optional)</span></span>
-                    </label>
-                    <select class="select select-bordered" id="recheckArr">
-                        <option value="">Auto-detect</option>
+            <fieldset id="libraryScope" class="work-stack">
+                <div class="work-field">
+                    <label for="runProtocol">Source</label>
+                    <select id="runProtocol">
+                        <option value="all">Torrents and Usenet</option>
+                        <option value="torrent">Torrents only</option>
+                        <option value="nzb">Usenet only</option>
                     </select>
                 </div>
-                <div class="form-control md:col-span-5">
-                    <label class="label py-1" for="recheckMediaId">
-                        <span class="label-text font-medium">Media id</span>
-                    </label>
-                    <input type="text" class="input input-bordered" id="recheckMediaId"
-                           placeholder="e.g. 12345" required>
+                <label class="work-check"><input type="checkbox" id="runIgnoreLastChecked">Include recently checked entries</label>
+                <label class="work-check"><input type="checkbox" id="runUnrestrictLink">Generate provider download links for torrent checks</label>
+            </fieldset>
+            <fieldset id="mediaScope" class="work-stack" hidden disabled>
+                <div class="work-field">
+                    <label for="recheckArr">Arr service</label>
+                    <select id="recheckArr"><option value="">Automatic · First matching service</option></select>
                 </div>
-                <div class="form-control md:col-span-2">
-                    <label class="label cursor-pointer justify-start gap-2 py-1">
-                        <input type="checkbox" class="checkbox checkbox-primary" id="recheckFix">
-                        <span class="label-text">Auto-repair</span>
-                    </label>
+                <div class="work-field">
+                    <label for="recheckMediaId">Media ID</label>
+                    <input type="text" id="recheckMediaId" required placeholder="Series, movie, TVDB or TMDB ID">
                 </div>
-                <div class="md:col-span-2">
-                    <button type="submit" class="btn btn-primary w-full" id="recheckMediaBtn">
-                        <i class="bi bi-search-heart mr-1"></i>Recheck
-                    </button>
-                </div>
-            </form>
-
-            <div id="recheckMediaResult" class="mt-4 hidden bg-base-200/60 rounded-lg p-4 text-sm"></div>
-        </div>
-    </div>
-
-    <!-- Run history -->
-    <div class="card bg-base-100 shadow-xl">
-        <div class="card-header">
-            <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 p-6 border-b border-base-200">
-                <h3 class="card-title text-xl">
-                    <i class="bi bi-clock-history mr-2"></i>Run history
-                </h3>
-                <div class="flex gap-2">
-                    <button id="clearHistoryBtn" class="btn btn-error btn-sm btn-outline">
-                        <i class="bi bi-trash mr-1"></i>Clear history
-                    </button>
-                    <button id="refreshHistoryBtn" class="btn btn-outline btn-sm">
-                        <i class="bi bi-arrow-clockwise mr-1"></i>Refresh
-                    </button>
-                </div>
-            </div>
-        </div>
-        <div class="card-body p-0">
-            <div class="overflow-x-auto">
-                <table class="table table-hover">
-                    <thead class="bg-base-200">
-                    <tr>
-                        <th>Started</th>
-                        <th>Trigger</th>
-                        <th>Status</th>
-                        <th>Probed</th>
-                        <th>Broken</th>
-                        <th>Repaired</th>
-                        <th>Cleared</th>
-                        <th>Duration</th>
-                        <th>Error</th>
-                    </tr>
-                    </thead>
-                    <tbody id="runsTableBody"></tbody>
-                </table>
-                <div id="noRunsMessage" class="text-center py-12 hidden text-base-content/70">
-                    <i class="bi bi-clipboard-x text-3xl block mb-2"></i>
-                    No runs yet.
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- Run options modal -->
-<dialog id="runRepairModal" class="modal">
-    <div class="modal-box max-w-2xl p-0">
-        <form method="dialog">
-            <button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button>
-        </form>
-        <div class="px-6 py-5 border-b border-base-200">
-            <h3 class="font-bold text-lg flex items-center gap-2 pr-10">
-                <i class="bi bi-play-fill text-primary"></i>Run repair
-            </h3>
-            <p class="text-sm opacity-70 mt-1">Choose how this one-off sweep should probe and act on entries.</p>
-        </div>
-        <form id="runRepairForm">
-            <div class="divide-y divide-base-200">
-                <label class="flex cursor-pointer items-start justify-between gap-4 px-6 py-4 hover:bg-base-200/60">
-                    <span class="flex gap-3">
-                        <i class="bi bi-calendar-x text-lg text-primary mt-0.5"></i>
-                        <span>
-                            <span class="block font-medium">Ignore last checked</span>
-                            <span class="block text-sm opacity-70">Probe every selected candidate, including entries checked recently.</span>
-                        </span>
-                    </span>
-                    <input type="checkbox" class="toggle toggle-primary mt-1" id="runIgnoreLastChecked">
-                </label>
-                <div class="px-6 py-4">
-                    <div class="flex gap-3 mb-3">
-                        <i class="bi bi-filter-circle text-lg text-primary mt-0.5"></i>
-                        <div>
-                            <div class="font-medium">Protocol</div>
-                            <div class="text-sm opacity-70">Choose which entries this run should check.</div>
-                        </div>
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <label class="label cursor-pointer justify-start gap-3 rounded-lg border border-base-300 px-3 py-2">
-                            <input type="radio" class="radio radio-primary radio-sm" name="runProtocol" value="all" id="runProtocolAll">
-                            <span class="label-text">Torrent and NZB</span>
-                        </label>
-                        <label class="label cursor-pointer justify-start gap-3 rounded-lg border border-base-300 px-3 py-2">
-                            <input type="radio" class="radio radio-primary radio-sm" name="runProtocol" value="torrent" id="runProtocolTorrent">
-                            <span class="label-text">Torrent</span>
-                        </label>
-                        <label class="label cursor-pointer justify-start gap-3 rounded-lg border border-base-300 px-3 py-2">
-                            <input type="radio" class="radio radio-primary radio-sm" name="runProtocol" value="nzb" id="runProtocolNZB">
-                            <span class="label-text">NZB</span>
-                        </label>
-                    </div>
-                </div>
-                <label class="flex cursor-pointer items-start justify-between gap-4 px-6 py-4 hover:bg-base-200/60">
-                    <span class="flex gap-3">
-                        <i class="bi bi-link-45deg text-lg text-primary mt-0.5"></i>
-                        <span>
-                            <span class="block font-medium">Unrestrict link</span>
-                            <span class="block text-sm opacity-70">Use provider download-link generation for torrent probes instead of the provider check endpoint.</span>
-                        </span>
-                    </span>
-                    <input type="checkbox" class="toggle toggle-primary mt-1" id="runUnrestrictLink">
-                </label>
-                <label class="flex cursor-pointer items-start justify-between gap-4 px-6 py-4 hover:bg-base-200/60">
-                    <span class="flex gap-3">
-                        <i class="bi bi-bandaid text-lg text-error mt-0.5"></i>
-                        <span>
-                            <span class="block font-medium">Auto-repair</span>
-                            <span class="block text-sm opacity-70">Send broken Arr-known files through delete and search after probing.</span>
-                        </span>
-                    </span>
-                    <input type="checkbox" class="toggle toggle-primary mt-1" id="runAutoRepair">
-                </label>
-            </div>
-            <div class="modal-action px-6 py-4 mt-0 bg-base-200/40">
-                <button type="button" class="btn btn-ghost" onclick="document.getElementById('runRepairModal').close()">Cancel</button>
-                <button type="submit" class="btn btn-primary" id="runRepairSubmitBtn">
-                    <i class="bi bi-play-fill mr-1"></i>Run
-                </button>
+            </fieldset>
+            <label class="work-check"><input type="checkbox" id="runAutoRepair">Also replace broken files through Arr</label>
+            <p id="runEffect" class="work-note"></p>
+            <p id="runError" class="work-danger" role="alert" hidden></p>
+            <div class="app-actions">
+                <button type="button" class="app-button" data-dismiss>Cancel</button>
+                <button type="submit" class="app-button app-primary" id="runRepairSubmitBtn">Start check</button>
             </div>
         </form>
-    </div>
-    <form method="dialog" class="modal-backdrop">
-        <button>close</button>
-    </form>
-</dialog>
-
-<!-- Clear state modal -->
-<dialog id="clearStateModal" class="modal">
-    <div class="modal-box max-w-lg">
-        <form method="dialog">
-            <button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button>
-        </form>
-        <h3 class="font-bold text-lg flex items-center gap-2 mb-4">
-            <i class="bi bi-eraser text-warning"></i>Clear State
-        </h3>
-        <form id="clearStateForm" class="space-y-3">
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2" id="clearStateOptions">
-                <label class="label cursor-pointer justify-between gap-3 rounded-lg border border-base-300 px-3 py-2">
-                    <span class="label-text">Repairing <span class="badge badge-sm ml-1" data-clear-state-count="repairing">0</span></span>
-                    <input type="checkbox" class="checkbox checkbox-primary" name="repair_state" value="repairing">
-                </label>
-                <label class="label cursor-pointer justify-between gap-3 rounded-lg border border-base-300 px-3 py-2">
-                    <span class="label-text">Broken <span class="badge badge-sm ml-1" data-clear-state-count="broken">0</span></span>
-                    <input type="checkbox" class="checkbox checkbox-primary" name="repair_state" value="broken">
-                </label>
-                <label class="label cursor-pointer justify-between gap-3 rounded-lg border border-base-300 px-3 py-2">
-                    <span class="label-text">Healthy <span class="badge badge-sm ml-1" data-clear-state-count="healthy">0</span></span>
-                    <input type="checkbox" class="checkbox checkbox-primary" name="repair_state" value="healthy">
-                </label>
-                <label class="label cursor-pointer justify-between gap-3 rounded-lg border border-base-300 px-3 py-2">
-                    <span class="label-text">Unknown <span class="badge badge-sm ml-1" data-clear-state-count="unknown">0</span></span>
-                    <input type="checkbox" class="checkbox checkbox-primary" name="repair_state" value="unknown">
-                </label>
-                <label class="label cursor-pointer justify-between gap-3 rounded-lg border border-base-300 px-3 py-2">
-                    <span class="label-text">Stale <span class="badge badge-sm ml-1" data-clear-state-count="stale">0</span></span>
-                    <input type="checkbox" class="checkbox checkbox-primary" name="repair_state" value="stale">
-                </label>
-                <label class="label cursor-pointer justify-between gap-3 rounded-lg border border-base-300 px-3 py-2">
-                    <span class="label-text">Unsupported <span class="badge badge-sm ml-1" data-clear-state-count="unsupported">0</span></span>
-                    <input type="checkbox" class="checkbox checkbox-primary" name="repair_state" value="unsupported">
-                </label>
-            </div>
-            <div id="clearStateError" class="text-error text-sm hidden"></div>
-            <div class="modal-action">
-                <button type="button" class="btn btn-ghost" onclick="document.getElementById('clearStateModal').close()">Cancel</button>
-                <button type="submit" class="btn btn-warning" id="clearStateSubmitBtn">
-                    <i class="bi bi-eraser mr-1"></i>Clear
-                </button>
-            </div>
-        </form>
-    </div>
-    <form method="dialog" class="modal-backdrop">
-        <button>close</button>
-    </form>
-</dialog>
-
-<!-- Broken entries modal -->
-<dialog id="brokenModal" class="modal">
-    <div class="modal-box max-w-6xl">
-        <form method="dialog">
-            <button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button>
-        </form>
-        <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4 pr-10">
-            <h3 class="font-bold text-lg flex items-center gap-2">
-                <i class="bi bi-bug text-error"></i>Broken entries
-                <span id="brokenModalCount" class="badge badge-error badge-sm">0</span>
-            </h3>
-            <button id="refreshBrokenBtn" class="btn btn-outline btn-sm">
-                <i class="bi bi-arrow-clockwise mr-1"></i>Refresh
-            </button>
-        </div>
-        <div class="overflow-x-auto">
-            <table class="table table-hover">
-                <thead class="bg-base-200">
-                <tr>
-                    <th></th>
-                    <th>Entry</th>
-                    <th>Protocol</th>
-                    <th>Files</th>
-                    <th>Broken</th>
-                    <th>Reason</th>
-                    <th>Last checked</th>
-                    <th>Last fix</th>
-                    <th class="text-right">Actions</th>
-                </tr>
-                </thead>
-                <tbody id="brokenTableBody"></tbody>
-            </table>
-            <div id="noBrokenMessage" class="text-center py-12 hidden text-base-content/70">
-                <i class="bi bi-check2-circle text-3xl block mb-2 text-success"></i>
-                No broken entries.
+    </dialog>
+    <dialog id="replacementDialog" class="work-dialog" aria-labelledby="replacementTitle">
+        <div class="work-stack">
+            <h2 id="replacementTitle">Review replacement</h2>
+            <ul id="replacementTargets"></ul>
+            <p class="work-note warn">Arr can delete broken files in these entries and search for new releases. This may interrupt playback. A replacement is not guaranteed.</p>
+            <p id="replacementError" class="work-danger" role="alert" hidden></p>
+            <div class="app-actions">
+                <button type="button" class="app-button" data-dismiss autofocus>Cancel</button>
+                <button type="button" id="confirmReplace" class="app-button work-danger">Delete and search again</button>
             </div>
         </div>
-        <div id="brokenPaginationBar" class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 mt-2 border-t border-base-200 hidden">
-            <div id="brokenPaginationInfo" class="text-xs opacity-70"></div>
-            <div id="brokenPaginationControls" class="join"></div>
+    </dialog>
+    <dialog id="par2Dialog" class="work-dialog" aria-labelledby="par2Title">
+        <div class="work-stack">
+            <h2 id="par2Title">Start PAR2 recovery?</h2>
+            <p id="par2Choice"></p>
+            <p class="work-note">Recovery may read the whole release. It pauses between articles during playback.</p>
+            <div class="app-actions">
+                <button type="button" class="app-button" data-dismiss autofocus>Cancel</button>
+                <button type="button" class="app-button app-primary" id="confirmRecovery">Start recovery</button>
+            </div>
         </div>
-    </div>
-    <form method="dialog" class="modal-backdrop">
-        <button>close</button>
-    </form>
-</dialog>
-
+    </dialog>
+    <dialog id="clearStateModal" class="work-dialog" aria-labelledby="clearStateTitle">
+        <form id="clearStateForm" class="work-stack">
+            <h2 id="clearStateTitle">Clear saved check results?</h2>
+            <p>This clears local results for every entry with a selected status. Files, provider copies and run history stay in place.</p>
+            <div id="clearStateOptions" class="work-stack"></div>
+            <p id="clearStateError" class="work-danger" role="alert" hidden></p>
+            <div class="app-actions">
+                <button type="button" class="app-button" data-dismiss autofocus>Cancel</button>
+                <button type="submit" class="app-button work-danger" id="clearStateSubmitBtn">Clear selected results</button>
+            </div>
+        </form>
+    </dialog>
+</section>
 <script>
-    document.addEventListener('DOMContentLoaded', () => {
-        window.repairManager = new RepairManager();
-    });
+    document.addEventListener('DOMContentLoaded', () => { window.repairManager = new RepairManager(); });
 </script>
 {{ end }}

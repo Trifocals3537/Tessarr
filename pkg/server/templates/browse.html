@@ -1,157 +1,60 @@
 {{ define "browse" }}
-<div class="space-y-4">
-    <!-- Breadcrumb Navigation -->
-    <div class="card bg-base-100 shadow-xl">
-        <div class="card-header">
-            <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 p-6 border-b border-base-200">
-                <h5 class="card-title">
-                    <div class="breadcrumbs text-sm">
-                        <ul id="breadcrumbNav">
-                            <li><a href="{{.URLBase}}browse" data-path="/">
-                                <i class="bi bi-house-door"></i> Home
-                            </a></li>
-                        </ul>
-                    </div>
-                </h5>
-                <div class="flex flex-wrap gap-2">
-                    <div>
-                        <input type="text" placeholder="Search files..."
-                               class="input input-sm flex-1 min-w-48"
-                               id="searchInput">
-                    </div>
-                    <div>
-                        <select class="select select-sm" id="pageSizeSelect">
-                            <option value="20" selected>20 per page</option>
-                            <option value="50">50 per page</option>
-                            <option value="100">100 per page</option>
-                        </select>
-                    </div>
-                    <div class="flex gap-2">
-                        <button class="btn btn-outline btn-sm" id="refreshBtn">
-                            <i class="bi bi-arrow-clockwise"></i>
-                            <span class="hidden sm:inline">Refresh</span>
-                        </button>
-                    </div>
-                </div>
+<section class="workflow library">
+    <nav id="breadcrumbNav" aria-label="Library path"></nav>
+    <div class="browse-controls">
+        <input id="searchInput" type="search" aria-label="Search this folder" placeholder="Search this folder" autocomplete="off">
+        <select id="browseSort" aria-label="Sort by">
+            <option value="name">Name</option>
+            <option value="size">Size</option>
+            <option value="mod_time">Modified</option>
+            <option value="active_debrid">Provider</option>
+        </select>
+        <button type="button" id="sortDirection" class="app-button"></button>
+        <button type="button" id="refreshBtn" class="app-button" aria-label="Refresh folder" title="Refresh folder">
+            <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+        </button>
+    </div>
+    <div class="work-list">
+        <div class="work-between browse-bar">
+            <label class="work-check"><input type="checkbox" id="selectAllCheckbox" disabled> <span id="selectionLabel">Select page</span></label>
+            <div id="bulkActionsBar" class="app-actions" hidden>
+                <button type="button" class="app-button" id="bulkDownloadBtn">Download files</button>
+                <button type="button" class="app-button work-danger" id="bulkDeleteBtn">Delete entries</button>
+                <button type="button" class="work-link" id="clearSelectionBtn">Clear</button>
             </div>
+            <span class="work-muted" id="browseScope"></span>
+        </div>
+        <div id="fileBrowserList" class="work-list-rows"></div>
+        <div id="emptyState" class="work-empty" role="status">Loading library…</div>
+    </div>
+    <div class="work-between">
+        <span id="paginationInfo" role="status" class="work-muted"></span>
+        <div class="app-actions">
+            <select id="pageSizeSelect" aria-label="Items per page">
+                <option value="20">20 per page</option>
+                <option value="50">50 per page</option>
+                <option value="100">100 per page</option>
+            </select>
+            <nav id="paginationControls" aria-label="Library pages" class="app-actions">
+                <button class="app-button" id="prevPage" disabled aria-label="Previous page"><i class="bi bi-chevron-left" aria-hidden="true"></i></button>
+                <span id="pageNumber" class="work-muted"></span>
+                <button class="app-button" id="nextPage" disabled aria-label="Next page"><i class="bi bi-chevron-right" aria-hidden="true"></i></button>
+            </nav>
         </div>
     </div>
-
-    <!-- Bulk Actions Bar -->
-    <div id="bulkActionsBar" class="card bg-base-100 shadow-xl hidden">
-        <div class="card-body py-3 px-6">
-            <div class="flex items-center justify-between">
-                <div class="flex items-center gap-3">
-                    <span class="text-sm font-medium">
-                        <span id="selectedCount">0</span> items selected
-                    </span>
-                </div>
-                <div class="flex gap-2">
-                    <button class="btn btn-sm btn-primary" id="bulkDownloadBtn">
-                        <i class="bi bi-download"></i>
-                        <span class="hidden sm:inline">Download</span>
-                    </button>
-                    <button class="btn btn-sm btn-error" id="bulkDeleteBtn">
-                        <i class="bi bi-trash"></i>
-                        <span class="hidden sm:inline">Delete</span>
-                    </button>
-                    <button class="btn btn-sm btn-ghost" id="clearSelectionBtn">
-                        <i class="bi bi-x-lg"></i>
-                    </button>
-                </div>
+    <dialog id="browseRemoval" class="work-dialog" aria-labelledby="browseRemovalTitle" aria-describedby="browseEffect">
+        <div class="work-stack">
+            <h2 id="browseRemovalTitle">Delete from the library?</h2>
+            <ul id="browseTargets"></ul>
+            <p id="browseEffect">This removes these library entries, associated queue items and local outputs. Provider copies can also be deleted. Playback may stop.</p>
+            <div class="app-actions">
+                <button type="button" class="app-button" id="cancelBrowseRemoval" autofocus>Cancel</button>
+                <button type="button" class="app-button work-danger" id="confirmBrowseRemoval">Delete from library and providers</button>
             </div>
         </div>
-    </div>
-
-    <!-- File Browser Table -->
-    <div class="card bg-base-100 shadow-xl">
-        <div class="card-body p-0">
-            <table class="table table-hover">
-                <thead class="bg-base-200">
-                <tr>
-                    <th class="w-12">
-                        <label class="cursor-pointer">
-                            <input type="checkbox" class="checkbox checkbox-sm checkbox-primary" id="selectAllCheckbox">
-                        </label>
-                    </th>
-                    <th class="w-12">
-                        <i class="bi bi-file-earmark"></i>
-                    </th>
-                    <th class="font-semibold">
-                        <button type="button"
-                                class="inline-flex items-center gap-1 hover:text-primary transition-colors"
-                                data-sort-key="name">
-                            <i class="bi bi-file-text"></i>Name
-                            <i class="bi bi-arrow-down-up text-xs" id="sortIndicator-name"></i>
-                        </button>
-                    </th>
-                    <th class="font-semibold">
-                        <button type="button"
-                                class="inline-flex items-center gap-1 hover:text-primary transition-colors"
-                                data-sort-key="size">
-                            <i class="bi bi-hdd"></i>Size
-                            <i class="bi bi-arrow-down-up text-xs" id="sortIndicator-size"></i>
-                        </button>
-                    </th>
-                    <th class="font-semibold">
-                        <button type="button"
-                                class="inline-flex items-center gap-1 hover:text-primary transition-colors"
-                                data-sort-key="mod_time">
-                            <i class="bi bi-calendar"></i>Modified
-                            <i class="bi bi-arrow-down-up text-xs" id="sortIndicator-mod_time"></i>
-                        </button>
-                    </th>
-                    <th class="font-semibold">
-                        <button type="button"
-                                class="inline-flex items-center gap-1 hover:text-primary transition-colors"
-                                data-sort-key="active_debrid">
-                            <i class="bi bi-cloud"></i>Selected Provider
-                            <i class="bi bi-arrow-down-up text-xs" id="sortIndicator-active_debrid"></i>
-                        </button>
-                    </th>
-                    <th class="font-semibold">
-                        <i class="bi bi-heart-pulse"></i> Health
-                    </th>
-                    <th class="font-semibold w-32">Actions</th>
-                </tr>
-                </thead>
-                <tbody id="fileBrowserList">
-                <!-- Files will be loaded here -->
-                </tbody>
-            </table>
-
-            <div class="flex flex-col sm:flex-row justify-between items-center p-6 border-t border-base-200 gap-4">
-                <div class="text-sm text-base-content/70">
-                    <span id="paginationInfo">Loading...</span>
-                </div>
-                <div class="join" id="paginationControls"></div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Empty State -->
-    <div class="card bg-base-100 shadow-xl hidden" id="emptyState">
-        <div class="card-body text-center py-16">
-            <div class="text-6xl text-base-content/30 mb-4">
-                <i class="bi bi-inbox"></i>
-            </div>
-            <h3 class="text-2xl font-bold mb-2">Empty Folder</h3>
-            <p class="text-base-content/70">No files or folders found here</p>
-        </div>
-    </div>
-</div>
-
-<!-- Context Menu -->
-<div id="contextMenu" class="dropdown dropdown-open hidden absolute z-50">
-    <div class="menu bg-base-200 rounded-box shadow-lg w-52 p-2">
-        <li id="contextDownload" class="hidden"><a><i class="bi bi-download"></i> Download</a></li>
-        <li id="contextDelete" class="hidden"><a class="text-error"><i class="bi bi-trash"></i> Delete Entry</a></li>
-    </div>
-</div>
-
+    </dialog>
+</section>
 <script>
-    document.addEventListener('DOMContentLoaded', () => {
-        window.fileBrowser = new FileBrowser();
-    });
+    document.addEventListener('DOMContentLoaded', () => { window.fileBrowser = new FileBrowser(); });
 </script>
 {{ end }}

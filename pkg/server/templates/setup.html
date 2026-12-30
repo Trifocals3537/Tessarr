@@ -1,89 +1,69 @@
 {{ define "setup" }}
-<div class="flex min-h-screen items-center justify-center bg-base-200 p-4">
-    <div class="card tessarr-card tessarr-setup-card overflow-hidden bg-base-100">
-        <div class="card-body min-w-0">
-            <div class="flex justify-between items-center mb-4">
-				<div class="flex items-center gap-3">
-					<img src="{{.URLBase}}images/logo.png" alt="Tessarr" class="h-12 w-12">
-					<div>
-						<p class="tessarr-kicker">Welcome</p>
-						<h2 class="card-title text-2xl">Tessarr Setup</h2>
-						<p class="text-sm opacity-70">Many sources. One library.</p>
-					</div>
-				</div>
-            </div>
-
-            <!-- Progress indicator -->
-            <div class="mb-8 w-full min-w-0 max-w-full overflow-x-auto pb-2">
-                <ul class="steps min-w-[44rem] w-full">
-                    <li class="step" data-step="1" id="step-indicator-1">Authentication</li>
-                    <li class="step" data-step="2" id="step-indicator-2">Debrid Account</li>
-                    <li class="step" data-step="3" id="step-indicator-3">Usenet Provider</li>
-                    <li class="step" data-step="4" id="step-indicator-4">Download Folder</li>
-                    <li class="step" data-step="5" id="step-indicator-5">Mount System</li>
-                    <li class="step" data-step="6" id="step-indicator-6">Overview</li>
-                </ul>
-            </div>
-
-            <!-- Loading state -->
-            <div id="loading-state" class="flex justify-center items-center py-12">
-                <span class="loading loading-spinner loading-lg"></span>
-            </div>
-
-            <!-- Error state -->
-            <div id="error-state" class="alert alert-error hidden mb-4">
-                <svg xmlns="http://www.w3.org/2000/svg" class="stroke-current shrink-0 h-6 w-6" fill="none"
-                     viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                          d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                </svg>
-                <span id="error-message">An error occurred</span>
-            </div>
-
-            <!-- Step 1: Authentication -->
+<main class="setup-shell">
+    <aside class="setup-rail">
+        <div class="setup-brand">
+            <img src="{{.URLBase}}images/logo.png" width="34" height="34" alt="">
+            <h1>Tessarr <span>Setup</span></h1>
+            <label class="app-theme" title="Toggle dark mode">
+                <input type="checkbox" id="themeToggle" class="sr-only" aria-label="Dark mode">
+                <i class="bi bi-sun" aria-hidden="true"></i>
+                <i class="bi bi-moon-stars" aria-hidden="true"></i>
+            </label>
+        </div>
+        <ol aria-label="Setup progress">
+            <li id="step-indicator-1"><span>Access</span></li>
+            <li id="step-indicator-2"><span>Debrid</span></li>
+            <li id="step-indicator-3"><span>Usenet</span></li>
+            <li id="step-indicator-4"><span>Downloads</span></li>
+            <li id="step-indicator-5"><span>Mount</span></li>
+            <li id="step-indicator-6"><span>Review</span></li>
+        </ol>
+        <p>Many sources. One library.</p>
+    </aside>
+    <section class="setup-panel">
+        <div class="setup-progress">
+            <span id="setup-progress" aria-live="polite"></span>
+            <span id="setup-status" role="status">Review before saving</span>
+        </div>
+        <div id="loading-state" role="status">Loading setup…</div>
+        <p id="error-state" class="hidden" role="alert"><span id="error-message"></span></p>
+        <div id="setup-steps">
             <div id="step-1" class="setup-step hidden">
-                <h3 class="text-xl font-semibold mb-4">Step 1: Authentication Setup (Optional)</h3>
-                <p class="text-sm text-gray-500 mb-4">Set up a username and password to protect your instance, or skip
-                    to continue without authentication.</p>
-
-                <form id="auth-form" class="space-y-4">
+                <h2 tabindex="-1">Set up access</h2>
+                <p class="setup-help">{{if .CanSkipAuth}}Create a sign-in for the web interface. You can skip this step while Tessarr listens only on this machine.{{else}}Choose a username and password for the web interface. Sign-in is required for this network address.{{end}}</p>
+                <form method="post" novalidate id="auth-form" class="space-y-4">
                     <div>
                         <label class="label" for="auth-username">
                             <span>Username</span>
                         </label>
                         <input type="text" class="input input-bordered w-full" id="auth-username" name="username"
-                               placeholder="Enter username">
+                               autocomplete="username" placeholder="Enter username">
                     </div>
                     <div>
                         <label class="label" for="auth-password">
                             <span>Password</span>
                         </label>
                         <input type="password" class="input input-bordered w-full" id="auth-password" name="password"
-                               placeholder="Enter password">
+                               autocomplete="new-password" placeholder="Enter password">
+                        <p class="label-text-alt">Use 6 to 72 bytes. Some characters use more than one byte.</p>
                     </div>
                     <div>
                         <label class="label" for="auth-confirm-password">
                             <span>Confirm Password</span>
                         </label>
                         <input type="password" class="input input-bordered w-full" id="auth-confirm-password"
-                               name="confirm_password" placeholder="Re-enter password">
+                               autocomplete="new-password" name="confirm_password" placeholder="Re-enter password">
                     </div>
                 </form>
-
-                <div class="flex justify-between mt-6">
-                    <button type="button" class="btn btn-ghost" id="skip-auth-btn">Skip Authentication</button>
-                    <button type="button" class="btn btn-primary" id="auth-next-btn">Next</button>
+                <div class="setup-actions">
+                    {{if .CanSkipAuth}}<button type="button" class="app-button" id="skip-auth-btn">Skip sign-in</button>{{end}}
+                    <button type="submit" form="auth-form" class="app-button app-primary" id="auth-next-btn">Continue</button>
                 </div>
             </div>
-
-            <!-- Step 2: Provider Account -->
             <div id="step-2" class="setup-step hidden">
-                <h3 class="text-xl font-semibold mb-2">Step 2: Add Debrid Account (Optional)</h3>
-                <p class="text-sm text-gray-500">Configure a debrid service to download and stream cached content.</p>
-                <p class="text-xs text-warning mb-4">You must configure at least one Debrid or Usenet provider before
-                    finishing the setup.</p>
-
-                <form id="debrid-form" class="space-y-4">
+                <h2 tabindex="-1">Connect a debrid account</h2>
+                <p class="setup-help">Choose a provider and enter its API key. For a Usenet-only library, skip this step.</p>
+                <form method="post" novalidate id="debrid-form" class="space-y-4">
                     <div>
                         <label class="label" for="debrid-provider">
                             <span>Debrid Provider</span>
@@ -101,31 +81,23 @@
                         <label class="label" for="debrid-api-key">
                             <span>API Key</span>
                         </label>
-                        <input type="text" class="input input-bordered w-full" id="debrid-api-key" name="api_key"
+                        <input type="password" autocomplete="off" class="input input-bordered w-full" id="debrid-api-key" name="api_key"
                                placeholder="Enter your API key" required>
                         <label class="label">
                             <span class="label-text-alt">Get your API key from your debrid provider's website</span>
                         </label>
                     </div>
                 </form>
-
-                <div class="flex justify-between mt-6">
-                    <button type="button" class="btn btn-ghost" id="debrid-back-btn">Back</button>
-                    <div class="flex gap-2">
-                        <button type="button" class="btn btn-ghost" id="skip-debrid-btn">Skip Debrid</button>
-                        <button type="button" class="btn btn-primary" id="debrid-next-btn">Next</button>
-                    </div>
+                <div class="setup-actions">
+                    <button type="button" class="app-button" id="debrid-back-btn">Back</button>
+                    <button type="button" class="app-button" id="skip-debrid-btn">Skip debrid</button>
+                    <button type="submit" form="debrid-form" class="app-button app-primary" id="debrid-next-btn">Continue</button>
                 </div>
             </div>
-
-            <!-- Step 3: Usenet (Optional) -->
             <div id="step-3" class="setup-step hidden">
-                <h3 class="text-xl font-semibold mb-2">Step 3: Usenet Configuration (Optional)</h3>
-                <p class="text-sm text-gray-500">Add a usenet provider to enable NZB streaming and downloading.</p>
-                <p class="text-xs text-warning mb-4">Either this usenet provider or the previous debrid step must be
-                    configured.</p>
-
-                <form id="usenet-form" class="space-y-4">
+                <h2 tabindex="-1">Connect a Usenet server</h2>
+                <p class="setup-help"><span id="usenet-help"></span></p>
+                <form method="post" novalidate id="usenet-form" class="space-y-4">
                     <div id="usenet-config" class="space-y-4">
                         <div class="grid grid-cols-2 gap-4">
                             <div>
@@ -140,7 +112,7 @@
                                     <span>Port</span>
                                 </label>
                                 <input type="number" class="input input-bordered w-full" id="usenet-port" name="port"
-                                       placeholder="563">
+                                       min="1" max="65535" placeholder="563">
                             </div>
                         </div>
                         <div class="grid grid-cols-2 gap-4">
@@ -156,10 +128,9 @@
                                     <span>Password</span>
                                 </label>
                                 <input type="password" class="input input-bordered w-full" id="usenet-password"
-                                       name="password" placeholder="Your usenet password">
+                                       autocomplete="new-password" name="password" placeholder="Your usenet password">
                             </div>
                         </div>
-
                         <div class="grid grid-cols-2 gap-4">
                             <div>
                                 <label class="label" for="usenet-max-connections">
@@ -177,9 +148,9 @@
                                 </label>
                                 <input type="number" class="input input-bordered w-full"
                                        id="usenet-max-connections-per-reader" name="reader_connections" placeholder="15"
-                                       min="1">
+                                       min="1" max="50">
                                 <label class="label">
-                                    <span class="label-text-alt">Higher = faster streaming</span>
+                                    <span class="label-text-alt">Up to 50 connections per stream</span>
                                 </label>
                             </div>
                         </div>
@@ -192,23 +163,16 @@
                         </div>
                     </div>
                 </form>
-
-                <div class="flex justify-between mt-6">
-                    <button type="button" class="btn btn-ghost" id="usenet-back-btn">Back</button>
-                    <div class="flex gap-2">
-                        <button type="button" class="btn btn-ghost" id="skip-usenet-btn">Skip Usenet</button>
-                        <button type="button" class="btn btn-primary" id="usenet-next-btn">Next</button>
-                    </div>
+                <div class="setup-actions">
+                    <button type="button" class="app-button" id="usenet-back-btn">Back</button>
+                    <button type="button" class="app-button" id="skip-usenet-btn">Skip Usenet</button>
+                    <button type="submit" form="usenet-form" class="app-button app-primary" id="usenet-next-btn">Continue</button>
                 </div>
             </div>
-
-            <!-- Step 4: Download Folder -->
             <div id="step-4" class="setup-step hidden">
-                <h3 class="text-xl font-semibold mb-4">Step 4: Download Folder</h3>
-                <p class="text-sm text-gray-500 mb-4">Specify where downloaded files should be stored on your
-                    system.</p>
-
-                <form id="download-form" class="space-y-4">
+                <h2 tabindex="-1">Choose a download folder</h2>
+                <p class="setup-help">Use a path that Tessarr can write to and your Arr apps can access.</p>
+                <form method="post" novalidate id="download-form" class="space-y-4">
                     <div>
                         <label class="label" for="download-folder">
                             <span>Download Folder Path</span>
@@ -220,48 +184,23 @@
                         </label>
                     </div>
                 </form>
-
-                <div class="flex justify-between mt-6">
-                    <button type="button" class="btn btn-ghost" id="download-back-btn">Back</button>
-                    <button type="button" class="btn btn-primary" id="download-next-btn">Next</button>
+                <div class="setup-actions">
+                    <button type="button" class="app-button" id="download-back-btn">Back</button>
+                    <button type="submit" form="download-form" class="app-button app-primary" id="download-next-btn">Continue</button>
                 </div>
             </div>
-
-            <!-- Step 5: Mount System -->
             <div id="step-5" class="setup-step hidden">
-                <h3 class="text-xl font-semibold mb-4">Step 5: Mount System Configuration</h3>
-                <p class="text-sm text-gray-500 mb-4">Choose and configure your preferred mount system for accessing
-                    files.</p>
-
-                <form id="mount-form" class="space-y-4">
-                    <div>
-                        <label class="label">
-                            <span>Mount Type</span>
-                        </label>
-                        <div class="flex gap-4">
-                            <label class="label cursor-pointer gap-2">
-                                <input type="radio" name="mount_type" value="dfs" class="radio" id="mount-type-dfs"
-                                       checked>
-                                <span class="label-text">DFS (Tessarr File System)</span>
-                            </label>
-                            <label class="label cursor-pointer gap-2">
-                                <input type="radio" name="mount_type" value="rclone" class="radio"
-                                       id="mount-type-rclone">
-                                <span class="label-text">Rclone</span>
-                            </label>
-                            <label class="label cursor-pointer gap-2">
-                                <input type="radio" name="mount_type" value="external_rclone" class="radio"
-                                       id="mount-type-external">
-                                <span class="label-text">External Mount</span>
-                            </label>
-                            <label class="label cursor-pointer gap-2">
-                                <input type="radio" name="mount_type" value="none" class="radio" id="mount-type-none">
-                                <span class="label-text">No Mount</span>
-                            </label>
-                        </div>
-                    </div>
-
-                    <div>
+                <h2 tabindex="-1">Choose how to mount files</h2>
+                <p class="setup-help">Use DFS for the built-in filesystem, manage a mount with Rclone, or connect an existing mount. You can also run without a mount.</p>
+                <form method="post" novalidate id="mount-form" class="space-y-4">
+                    <fieldset class="setup-mounts">
+                        <legend class="sr-only">Mount type</legend>
+                        <label><input type="radio" name="mount_type" value="dfs" class="radio radio-sm radio-primary" id="mount-type-dfs" checked>DFS</label>
+                        <label><input type="radio" name="mount_type" value="rclone" class="radio radio-sm radio-primary" id="mount-type-rclone">Rclone</label>
+                        <label><input type="radio" name="mount_type" value="external_rclone" class="radio radio-sm radio-primary" id="mount-type-external">External Rclone</label>
+                        <label><input type="radio" name="mount_type" value="none" class="radio radio-sm radio-primary" id="mount-type-none">No mount</label>
+                    </fieldset>
+                    <div id="mount-path-container">
                         <label class="label" for="mount-path">
                             <span>Mount Path</span>
                         </label>
@@ -271,7 +210,6 @@
                             <span class="label-text-alt">Path where the filesystem will be mounted</span>
                         </label>
                     </div>
-
                     <div id="cache-dir-container">
                         <label class="label" for="cache-dir">
                             <span>Cache Directory</span>
@@ -279,13 +217,10 @@
                         <input type="text" class="input input-bordered w-full" id="cache-dir" name="cache_dir"
                                placeholder="/tmp/tessarr-cache" required>
                         <label class="label">
-                            <span class="label-text-alt">Directory for caching file chunks</span>
+                            <span class="label-text-alt" id="cache-help"></span>
                         </label>
                     </div>
-
-                    <!-- Rclone-specific options (hidden by default) -->
                     <div id="rclone-options" class="hidden">
-                        <div class="divider">Rclone Options</div>
                         <div>
                             <label class="label" for="rclone-buffer-size">
                                 <span>Buffer Size (Optional)</span>
@@ -295,81 +230,57 @@
                         </div>
                     </div>
                 </form>
-
-                <div class="flex justify-between mt-6">
-                    <button type="button" class="btn btn-ghost" id="mount-back-btn">Back</button>
-                    <button type="button" class="btn btn-primary" id="mount-next-btn">Next</button>
+                <div class="setup-actions">
+                    <button type="button" class="app-button" id="mount-back-btn">Back</button>
+                    <button type="submit" form="mount-form" class="app-button app-primary" id="mount-next-btn">Review setup</button>
                 </div>
             </div>
-
-            <!-- Step 6: Overview -->
             <div id="step-6" class="setup-step hidden">
-                <h3 class="text-xl font-semibold mb-4">Step 6: Configuration Overview</h3>
-                <p class="text-sm text-gray-500 mb-4">Review your configuration before completing the setup.</p>
-
-                <div class="space-y-4">
-                    <!-- Authentication -->
-                    <div class="card bg-base-200">
-                        <div class="card-body p-4">
-                            <h4 class="font-semibold">Authentication</h4>
-                            <p id="overview-auth" class="text-sm text-gray-600"></p>
-                        </div>
+                <h2 tabindex="-1">Review setup</h2>
+                <p class="setup-help">Check the settings below. Passwords and API keys stay hidden.</p>
+                <dl class="setup-review">
+                    <div>
+                        <dt>Access</dt>
+                        <dd id="overview-auth"></dd>
+                        <dd><button type="button" data-edit="1" aria-label="Edit Access">Edit</button></dd>
                     </div>
-
-                    <!-- Provider Account -->
-                    <div class="card bg-base-200">
-                        <div class="card-body p-4">
-                            <h4 class="font-semibold">Debrid Account</h4>
-                            <div id="overview-debrid" class="text-sm text-gray-600"></div>
-                        </div>
+                    <div>
+                        <dt>Debrid</dt>
+                        <dd id="overview-debrid"></dd>
+                        <dd><button type="button" data-edit="2" aria-label="Edit Debrid">Edit</button></dd>
                     </div>
-
-                    <!-- Usenet Configuration -->
-                    <div class="card bg-base-200">
-                        <div class="card-body p-4">
-                            <h4 class="font-semibold">Usenet Configuration</h4>
-                            <div id="overview-usenet" class="text-sm text-gray-600"></div>
-                        </div>
+                    <div>
+                        <dt>Usenet</dt>
+                        <dd id="overview-usenet"></dd>
+                        <dd><button type="button" data-edit="3" aria-label="Edit Usenet">Edit</button></dd>
                     </div>
-
-                    <!-- Download Folder -->
-                    <div class="card bg-base-200">
-                        <div class="card-body p-4">
-                            <h4 class="font-semibold">Download Folder</h4>
-                            <p id="overview-download" class="text-sm text-gray-600"></p>
-                        </div>
+                    <div>
+                        <dt>Downloads</dt>
+                        <dd id="overview-download"></dd>
+                        <dd><button type="button" data-edit="4" aria-label="Edit Downloads">Edit</button></dd>
                     </div>
-
-                    <!-- Mount System -->
-                    <div class="card bg-base-200">
-                        <div class="card-body p-4">
-                            <h4 class="font-semibold">Mount System</h4>
-                            <div id="overview-mount" class="text-sm text-gray-600"></div>
-                        </div>
+                    <div>
+                        <dt>Mount</dt>
+                        <dd id="overview-mount"></dd>
+                        <dd><button type="button" data-edit="5" aria-label="Edit Mount">Edit</button></dd>
                     </div>
+                </dl>
+                <div class="setup-restart">
+                    <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                    <div><strong>Restart required</strong>
+                    <p>Saving restarts Tessarr immediately and may interrupt active streams and downloads.</p></div>
                 </div>
-
-                <div class="alert alert-info mt-6">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
-                         class="stroke-current shrink-0 w-6 h-6">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                              d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-                    </svg>
-                    <span>The application will restart after you click finish to apply these changes.</span>
-                </div>
-
-                <div class="flex justify-between mt-6">
-                    <button type="button" class="btn btn-ghost" id="overview-back-btn">Back</button>
-                    <button type="button" class="btn btn-primary" id="finish-btn">
-                        <span id="finish-btn-text">Finish Setup</span>
-                        <span id="finish-btn-loading" class="loading loading-spinner loading-sm hidden"></span>
+                <div class="setup-actions">
+                    <button type="button" class="app-button" id="overview-back-btn">Back</button>
+                    <button type="button" class="app-button app-primary" id="finish-btn">
+                        <span id="finish-btn-text">Save and restart Tessarr</span>
+                        <span id="finish-btn-loading" class="hidden">Saving…</span>
                     </button>
                 </div>
             </div>
         </div>
-    </div>
-</div>
-
+    </section>
+</main>
 <script>
     document.addEventListener('DOMContentLoaded', () => {
         window.setupWizard = new SetupWizard();

@@ -31,14 +31,29 @@ type FailedReadRange struct {
 	FileID   string `json:"file_id,omitempty"`
 }
 
-// Only complete, successful file probes are reusable. Revision and both file
-// set and source fingerprints fence them against replacement and newer reads.
+// HealthProbeFailure records only the source and a classified failure. File
+// identity and Arr links must be reconstructed from the current candidate.
+type HealthProbeFailure struct {
+	Fingerprint string `json:"fingerprint"`
+	Reason      string `json:"reason"`
+}
+
+// Only completed probes are reusable within an interrupted check. Revision
+// and both fingerprints fence them against replacement and newer reads.
 type HealthProbeProgress struct {
-	StartedAt   time.Time         `json:"started_at"`
-	Revision    uint64            `json:"revision"`
-	Fingerprint string            `json:"fingerprint"`
-	Mode        string            `json:"mode"`
-	Verified    map[string]string `json:"verified"`
+	StartedAt   time.Time                     `json:"started_at"`
+	Revision    uint64                        `json:"revision"`
+	Fingerprint string                        `json:"fingerprint"`
+	Mode        string                        `json:"mode"`
+	Verified    map[string]string             `json:"verified"`
+	Confirmed   map[string]HealthProbeFailure `json:"confirmed,omitempty"`
+}
+
+func (h *EntryHealth) invalidateProbe() {
+	h.ProbeProgress = nil
+	h.IncompleteFiles = nil
+	h.IncompleteReason = ""
+	h.IncompleteReasons = nil
 }
 
 func addFailedRead(h *EntryHealth, f FailedReadRange) {
@@ -126,7 +141,7 @@ func (s *Storage) BindHealthAlias(alias, canonical string) error {
 			dest.Dirty = true
 			dest.DirtyReason = source.DirtyReason
 			dest.DirtyRevision = max(dest.DirtyRevision, source.DirtyRevision) + 1
-			dest.ProbeProgress = nil
+			dest.invalidateProbe()
 			dest.NextCheckDueAt = time.Time{}
 			for _, f := range source.FailedReads {
 				addFailedRead(dest, f)

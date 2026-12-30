@@ -4,7 +4,7 @@
     <div class="work-note warn" role="alert">{{.SetupError}} <a href="{{.URLBase}}settings">Review settings</a></div>
     {{end}}
     <nav class="work-tabs" aria-label="Repair tools" id="repairTools">
-        <a href="#attention" aria-controls="attentionPanel">Needs attention <span class="app-count" id="brokenCountBadge" hidden></span></a>
+        <a href="#attention" aria-controls="attentionPanel">Needs attention <span class="app-count" id="brokenCountBadge" title="Broken entries" hidden></span></a>
         <a href="#history" aria-controls="historyPanel">Run history</a>
         <a href="#par2" aria-controls="par2Panel">PAR2 recovery</a>
         <a href="#cleanup" aria-controls="cleanupPanel">Cleanup</a>
@@ -20,7 +20,7 @@
     </section>
     <section id="attentionPanel" class="work-stack">
         <div class="work-between">
-            <h2 id="issueTitle">Broken entries</h2>
+            <h2 id="issueTitle">Broken and incomplete checks</h2>
             <div class="app-actions">
                 <button class="app-button" id="refreshBrokenBtn" type="button"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Refresh</button>
                 <button class="app-button" id="runNowBtn" type="button"><i class="bi bi-search" aria-hidden="true"></i>Run checks</button>
@@ -30,7 +30,7 @@
         <div id="brokenList" class="work-list"><div class="work-empty" role="status">Loading entry checks…</div></div>
         <div class="work-between" id="brokenFooter" hidden>
             <span class="work-muted" id="brokenPaginationInfo"></span>
-            <nav id="brokenPaginationControls" class="app-actions" aria-label="Broken entries" hidden>
+            <nav id="brokenPaginationControls" class="app-actions" aria-label="Entry checks" hidden>
                 <button type="button" class="app-button" id="previousBroken">Previous</button>
                 <button type="button" class="app-button" id="nextBroken">Next</button>
             </nav>

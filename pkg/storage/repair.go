@@ -249,9 +249,13 @@ type EntryHealth struct {
 	DirtyRevision uint64            `json:"dirty_revision,omitempty"`
 	FailedReads   []FailedReadRange `json:"failed_reads,omitempty"`
 	// Missing/overflowed evidence cannot be acknowledged by a sampled check.
-	FailedReadsIncomplete bool                 `json:"failed_reads_incomplete,omitempty"`
-	IncompleteFiles       []string             `json:"incomplete_files,omitempty"`
-	ProbeProgress         *HealthProbeProgress `json:"probe_progress,omitempty"`
+	FailedReadsIncomplete bool     `json:"failed_reads_incomplete,omitempty"`
+	IncompleteFiles       []string `json:"incomplete_files,omitempty"`
+	// The common cause is stored once for large packs. Per-file codes
+	// describe exceptions, independently of the original dirty signal.
+	IncompleteReason  string               `json:"incomplete_reason,omitempty"`
+	IncompleteReasons map[string]string    `json:"incomplete_reasons,omitempty"`
+	ProbeProgress     *HealthProbeProgress `json:"probe_progress,omitempty"`
 	// Alias records forward failures to one verified canonical health row.
 	CanonicalEntry string            `json:"canonical_entry,omitempty"`
 	AliasRevisions map[string]uint64 `json:"alias_revisions,omitempty"`
@@ -344,7 +348,8 @@ func (s *Storage) saveEntryHealthLocked(state *EntryHealth) error {
 			state.NextCheckDueAt = current.NextCheckDueAt
 			state.FailedReads = current.FailedReads
 			state.FailedReadsIncomplete = current.FailedReadsIncomplete
-			state.ProbeProgress = nil
+			state.invalidateProbe()
+			state.BrokenFiles = current.BrokenFiles
 			if current.Protocol != "" {
 				state.Protocol = current.Protocol
 			}
@@ -589,7 +594,7 @@ func (s *Storage) markEntryDirtyLocked(entryName string, protocol config.Protoco
 	state.Cleared = false
 	state.DirtyReason = reason
 	state.DirtyRevision++
-	state.ProbeProgress = nil
+	state.invalidateProbe()
 	if failed != nil {
 		addFailedRead(state, *failed)
 		// Preserve last verified timestamps, but a new failed range makes

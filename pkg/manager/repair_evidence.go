@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -95,6 +95,9 @@ func (r *Repair) fileProbeFingerprint(item *storage.EntryItem, name string) (str
 func failedRangesFor(h *storage.EntryHealth, item *storage.EntryItem) (map[string][]storage.FailedReadRange, error) {
 	out := make(map[string][]storage.FailedReadRange)
 	if h.FailedReadsIncomplete || (h.Dirty && strings.HasPrefix(h.DirtyReason, "read_failure") && len(h.FailedReads) == 0) {
+		if len(h.FailedReads) > 0 {
+			return out, errors.New("failed_range_evidence_incomplete")
+		}
 		return out, errors.New("failed_range_evidence_unavailable")
 	}
 	for _, failed := range h.FailedReads {
@@ -107,65 +110,116 @@ func failedRangesFor(h *storage.EntryHealth, item *storage.EntryItem) (map[strin
 	return out, nil
 }
 
+// Keep raw provider errors (including URLs) out of persisted diagnostics.
+func probeErrorReason(err error, fallback string) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "probe_timeout"
+	case errors.Is(err, context.Canceled):
+		return "probe_cancelled"
+	default:
+		return fallback
+	}
+}
+
+func checkInterruption(ctx context.Context) string {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return "check_timeout"
+	case context.Canceled:
+		return "check_cancelled"
+	}
+	return ""
+}
+
+func (r *Repair) resumeFile(item *storage.EntryItem, name string, progress *storage.HealthProbeProgress) (fileResult, bool) {
+	fingerprint := progress.Verified[name]
+	failure, broken := progress.Confirmed[name]
+	if broken {
+		fingerprint = failure.Fingerprint
+	}
+	if fingerprint == "" || (broken && failure.Reason == "") {
+		return fileResult{}, false
+	}
+	current, err := r.fileProbeFingerprint(item, name)
+	if err != nil || current != fingerprint {
+		return fileResult{}, false
+	}
+	file := item.Files[name]
+	entry, err := r.manager.GetEntry(file.InfoHash)
+	if err != nil || entry == nil {
+		return fileResult{}, false
+	}
+	return fileResult{name: name, infoHash: file.InfoHash, protocol: entry.Protocol,
+		healthy: !broken, broken: broken, reason: failure.Reason, sourceFingerprint: current}, true
+}
+
 func (r *Repair) probeFilesWithEvidence(ctx context.Context, c *candidate, h *storage.EntryHealth, names []string, opts RepairRunOptions) []fileResult {
 	ranges, evidenceErr := failedRangesFor(h, c.item)
-	// On large packs, probe the exact failures before unrelated files. A
-	// bounded event recheck should make progress on the reported failure even
-	// when it cannot visit every file in one pass.
+	// Probe the exact failures before unrelated files on large packs.
 	sort.SliceStable(names, func(i, j int) bool {
 		return len(ranges[names[i]]) > 0 && len(ranges[names[j]]) == 0
 	})
 	fingerprint := storage.EntryItemRepairFingerprint(c.item)
 	mode := fmt.Sprintf("v2:content=true:unrestrict=%t:scope=%s", opts.UnrestrictLink, r.effectiveProtocolScope(opts))
-	if h.ProbeProgress == nil || h.ProbeProgress.Revision != h.DirtyRevision || h.ProbeProgress.Fingerprint != fingerprint || h.ProbeProgress.Mode != mode || h.ProbeProgress.StartedAt.IsZero() || time.Since(h.ProbeProgress.StartedAt) > 24*time.Hour {
-		h.ProbeProgress = &storage.HealthProbeProgress{Revision: h.DirtyRevision, Fingerprint: fingerprint, Mode: mode, StartedAt: time.Now(), Verified: make(map[string]string)}
+	p := h.ProbeProgress
+	if p == nil || p.Revision != h.DirtyRevision || p.Fingerprint != fingerprint || p.Mode != mode || p.StartedAt.IsZero() || time.Since(p.StartedAt) > 24*time.Hour {
+		p = &storage.HealthProbeProgress{Revision: h.DirtyRevision, Fingerprint: fingerprint, Mode: mode, StartedAt: time.Now()}
+		h.ProbeProgress = p
 	}
-	if h.ProbeProgress.Verified == nil {
-		h.ProbeProgress.Verified = make(map[string]string)
+	if p.Verified == nil {
+		p.Verified = make(map[string]string)
 	}
+	if p.Confirmed == nil {
+		p.Confirmed = make(map[string]storage.HealthProbeFailure)
+	}
+
+	// Restore all valid verdicts before a slow sibling can exhaust the budget.
+	// A cache hit needs neither a provider request nor another storage sync.
 	results := make([]fileResult, len(names))
+	for i, name := range names {
+		if evidenceErr == nil {
+			if res, ok := r.resumeFile(c.item, name, p); ok {
+				results[i] = res
+				continue
+			}
+		}
+		delete(p.Verified, name)
+		delete(p.Confirmed, name)
+		results[i].name = name
+	}
+
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(repairFilesPerEntry)
+	opts.VerifyContent = true // Always validate supported NZB heads on a recheck.
 	for i, name := range names {
+		if gctx.Err() != nil {
+			break
+		}
+		if results[i].healthy || results[i].broken {
+			continue
+		}
 		g.Go(func() error {
-			res := fileResult{name: name, reason: "context_cancelled"}
 			if gctx.Err() != nil {
-				results[i] = res
 				return nil
 			}
 			before, err := r.fileProbeFingerprint(c.item, name)
-			mu.Lock()
-			cached := err == nil && before != "" && h.ProbeProgress.Verified[name] == before
-			mu.Unlock()
-			if cached {
-				f := c.item.Files[name]
-				e, loadErr := r.manager.GetEntry(f.InfoHash)
-				if loadErr == nil && e != nil {
-					res = fileResult{name: name, infoHash: f.InfoHash, protocol: e.Protocol, healthy: true}
-				}
-			} else {
-				probeOpts := opts
-				// Even a historically clean row can have a wrong head: old STAT
-				// checks discarded its failure evidence. Rechecks always validate
-				// supported NZB heads, with the existing global slot limit.
-				probeOpts.VerifyContent = true
-				res = r.probeFile(gctx, c.item, name, probeOpts)
-				checkKnownRange := res.healthy || (res.protocol == config.ProtocolTorrent && !res.broken &&
-					(res.reason == "provider_check_unsupported" || res.reason == "provider_probe_error" || res.reason == "unrestrict_link_error"))
-				if gctx.Err() == nil && checkKnownRange && len(ranges[name]) > 0 {
-					if err := r.verifyFailedRanges(gctx, res, c.item.Files[name], ranges[name]); err != nil {
-						res.healthy = false
-						res.reason = "failed_range_check_incomplete"
-						if isDefinitiveRangeFailure(err) {
-							res.broken = true
-							res.reason = "failed_range_unavailable"
-							if isRepeatedLinkRejection(err) {
-								res.reason = link.CodeRepeatedLinkRejection
-							} else if res.protocol == config.ProtocolNZB {
-								if reason := usenetContentFailureReason(err); reason != "" {
-									res.reason = reason
-								}
+			res := r.probeFile(gctx, c.item, name, opts)
+			checkKnownRange := res.healthy || (res.protocol == config.ProtocolTorrent && !res.broken &&
+				(res.reason == "provider_check_unsupported" || res.reason == "provider_probe_error" || res.reason == "unrestrict_link_error" || res.reason == "probe_timeout"))
+			if gctx.Err() == nil && checkKnownRange && len(ranges[name]) > 0 {
+				if err := r.verifyFailedRanges(gctx, res, c.item.Files[name], ranges[name]); err != nil {
+					res.healthy = false
+					res.reason = probeErrorReason(err, "failed_range_check_incomplete")
+					if isDefinitiveRangeFailure(err) {
+						res.broken = true
+						res.reason = "failed_range_unavailable"
+						if isRepeatedLinkRejection(err) {
+							res.reason = link.CodeRepeatedLinkRejection
+						} else if res.protocol == config.ProtocolNZB {
+							if reason := usenetContentFailureReason(err); reason != "" {
+								res.reason = reason
 							}
 						}
 					}
@@ -173,50 +227,60 @@ func (r *Repair) probeFilesWithEvidence(ctx context.Context, c *candidate, h *st
 			}
 			if evidenceErr != nil {
 				res.healthy = false
-				res.incomplete = true
-				res.reason = evidenceErr.Error()
+				res.incompleteReason = evidenceErr.Error()
 			}
 			after, afterErr := r.fileProbeFingerprint(c.item, name)
-			if err != nil || afterErr != nil || before != after || gctx.Err() != nil {
-				res.healthy = false
-				res.broken = false
-				res.incomplete = true
-				res.reason = "probe_target_changed_or_incomplete"
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if res.healthy {
-				h.ProbeProgress.Verified[name] = after
-				snapshot := *h
-				progress := *h.ProbeProgress
-				progress.Verified = maps.Clone(progress.Verified)
-				snapshot.ProbeProgress = &progress
-				if err := r.manager.storage.SaveEntryHealth(&snapshot); err != nil {
-					res.healthy = false
-					res.reason = "progress_persistence_failed"
+			switch {
+			case gctx.Err() != nil:
+				res.healthy, res.broken = false, false
+				res.incompleteReason = checkInterruption(gctx)
+			case err != nil || afterErr != nil:
+				if res.healthy || res.broken {
+					res.incompleteReason = "probe_target_unavailable"
 				}
+				res.healthy, res.broken = false, false
+			case before != after:
+				res.healthy, res.broken = false, false
+				res.incompleteReason = "probe_target_changed"
 			}
 			res.sourceFingerprint = after
+			if res.incompleteReason == "" && (res.healthy || res.broken) {
+				// Save only proofs completed before cancellation. The lock covers
+				// both maps through synchronous serialization of the snapshot.
+				mu.Lock()
+				if res.broken {
+					p.Confirmed[name] = storage.HealthProbeFailure{Fingerprint: after, Reason: res.reason}
+				} else {
+					p.Verified[name] = after
+				}
+				snapshot := *h
+				if err := r.manager.storage.SaveEntryHealth(&snapshot); err != nil {
+					delete(p.Verified, name)
+					delete(p.Confirmed, name)
+					res.healthy, res.broken = false, false
+					res.incompleteReason = "progress_persistence_failed"
+				}
+				mu.Unlock()
+			}
 			results[i] = res
 			return nil
 		})
 	}
 	_ = g.Wait()
 	// A later file can change the source/account after an earlier file finished.
-	// Revalidate every verdict before publishing or authorizing repair.
+	// A deadline alone invalidates only the work that did not finish.
 	for i := range results {
 		res := &results[i]
 		if !res.healthy && !res.broken {
+			res.incompleteReason = cmp.Or(res.incompleteReason, res.reason, checkInterruption(ctx), "probe_incomplete")
 			continue
 		}
 		current, err := r.fileProbeFingerprint(c.item, res.name)
-		changed := err != nil || current != res.sourceFingerprint
-		if changed || ctx.Err() != nil {
-			res.healthy, res.broken, res.incomplete = false, false, true
-			res.reason = "probe_target_changed_or_incomplete"
-			if changed {
-				delete(h.ProbeProgress.Verified, res.name)
-			}
+		if err != nil || current != res.sourceFingerprint {
+			res.healthy, res.broken = false, false
+			res.incompleteReason = "probe_target_changed"
+			delete(p.Verified, res.name)
+			delete(p.Confirmed, res.name)
 		}
 	}
 	return results

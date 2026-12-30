@@ -82,7 +82,7 @@ type fileResult struct {
 	protocol          config.Protocol
 	healthy           bool
 	broken            bool
-	incomplete        bool
+	incompleteReason  string // separate from any independently confirmed failure
 	sourceFingerprint string
 	reason            string // populated only when broken or unknown
 }
@@ -282,7 +282,7 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 
 			// Still broken after the inline debrid re-insert: escalate to the
 			// Arr delete + re-search for just this entry.
-			if autoRepair && h.Status == storage.HealthBroken {
+			if autoRepair && !h.Dirty && h.Status == storage.HealthBroken {
 				r.healBrokenEntry(gctx, run, &runMu, name, h)
 			}
 
@@ -307,6 +307,30 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 		})
 	}
 	return g.Wait()
+}
+
+// A deadline can leave hundreds of files unfinished for the same reason.
+// Only store a second copy of the filename when its cause differs.
+func recordIncompleteChecks(ctx context.Context, h *storage.EntryHealth, results []fileResult) {
+	h.IncompleteFiles, h.IncompleteReasons = nil, nil
+	h.IncompleteReason = checkInterruption(ctx)
+	if len(results) == 0 {
+		h.IncompleteReason = "no_active_files"
+	}
+	for _, res := range results {
+		if res.incompleteReason == "" {
+			continue
+		}
+		h.IncompleteFiles = append(h.IncompleteFiles, res.name)
+		if h.IncompleteReason == "" {
+			h.IncompleteReason = res.incompleteReason
+		} else if res.incompleteReason != h.IncompleteReason {
+			if h.IncompleteReasons == nil {
+				h.IncompleteReasons = make(map[string]string)
+			}
+			h.IncompleteReasons[res.name] = res.incompleteReason
+		}
+	}
 }
 
 // probeEntry probes one entry: marks it repairing, probes its files (≤2 in
@@ -340,14 +364,31 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	}
 
 	names := orderedFilenames(c.item)
+	// Never use an interrupted check's cached failure to initiate a repair.
+	if autoRepair && h.ProbeProgress != nil {
+		h.ProbeProgress.Confirmed = nil
+	}
 	results := r.probeFilesWithEvidence(ctx, c, h, names, opts)
-	if autoRepair && len(h.FailedReads) == 0 && !h.FailedReadsIncomplete && !strings.HasPrefix(h.DirtyReason, "read_failure") {
+	fingerprint := storage.EntryItemRepairFingerprint(c.item)
+	recordIncompleteChecks(ctx, h, results)
+	matchesTarget := func() bool {
+		current, err := s.GetEntryItem(c.name)
+		return err == nil && storage.EntryItemRepairFingerprint(current) == fingerprint
+	}
+	current := matchesTarget()
+	if autoRepair && current && h.IncompleteReason == "" && ctx.Err() == nil && len(h.FailedReads) == 0 &&
+		!h.FailedReadsIncomplete && !strings.HasPrefix(h.DirtyReason, "read_failure") {
 		r.autoHealResults(ctx, results, heal)
+		current = matchesTarget()
+	}
+	if !current {
+		h.IncompleteReason = "probe_target_changed"
+		h.IncompleteFiles, h.IncompleteReasons, h.ProbeProgress = nil, nil, nil
+		results = nil
 	}
 
 	broken := r.brokenFiles(c, results)
 	final := rollupStatus(results)
-	fingerprint := storage.EntryItemRepairFingerprint(c.item)
 	if c.retainArrLinks && !autoRepair && fingerprint != "" && h.Fingerprint == fingerprint {
 		retainArrLinks(h, broken)
 	}
@@ -359,23 +400,10 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	h.Fingerprint = fingerprint
 	h.LastCheckedAt = time.Now()
 	h.NextCheckDueAt = h.LastCheckedAt.Add(r.recheckInterval())
-	complete := ctx.Err() == nil
-	h.IncompleteFiles = nil
-	for _, result := range results {
-		if result.incomplete || (!result.healthy && !result.broken) {
-			complete = false
-			h.IncompleteFiles = append(h.IncompleteFiles, result.name)
-		}
+	if h.IncompleteReason == "" && ctx.Err() != nil {
+		h.IncompleteReason = checkInterruption(ctx)
 	}
-	if current, err := s.GetEntryItem(c.name); err != nil || storage.EntryItemRepairFingerprint(current) != h.Fingerprint {
-		complete = false
-		h.Status = storage.HealthUnknown
-		h.ProbeProgress = nil
-	}
-	if len(names) == 0 {
-		complete = false
-	}
-	if !complete {
+	if h.IncompleteReason != "" {
 		if h.Status == storage.HealthHealthy {
 			h.Status = storage.HealthUnknown
 		}
@@ -461,7 +489,7 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 		res.broken = true
 		res.reason = reason
 	} else {
-		res.reason = "usenet_probe_error"
+		res.reason = probeErrorReason(err, "usenet_probe_error")
 	}
 	return res
 }
@@ -519,7 +547,7 @@ func (r *Repair) probeTorrentFile(ctx context.Context, entry *storage.Entry, fil
 		res.broken = true
 		res.reason = "hoster_unavailable"
 	} else {
-		res.reason = "provider_probe_error"
+		res.reason = probeErrorReason(err, "provider_probe_error")
 	}
 	return res
 }
@@ -564,7 +592,7 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 		}
 		return res
 	}
-	res.reason = "unrestrict_link_error"
+	res.reason = probeErrorReason(err, "unrestrict_link_error")
 	return res
 }
 
@@ -574,7 +602,7 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal *healCache) {
 	byHash := make(map[string][]int)
 	for i, res := range results {
-		if !res.broken || res.incomplete || res.protocol != config.ProtocolTorrent || res.infoHash == "" {
+		if !res.broken || res.incompleteReason != "" || res.protocol != config.ProtocolTorrent || res.infoHash == "" {
 			continue
 		}
 		byHash[res.infoHash] = append(byHash[res.infoHash], i)

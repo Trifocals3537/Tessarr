@@ -114,11 +114,17 @@ func TestDefinitiveRangeFailureRequiresAllProviders(t *testing.T) {
 func TestHealthRepeatedLinkRejectionMarksOnlyFailedFile(t *testing.T) {
 	r, entry, item := newEvidenceRepair(t, 3)
 	const failedName = "video-002.mkv"
+	var checks atomic.Int32
+	var resume atomic.Bool
 	// A generic provider check can itself be inconclusive. The direct range
 	// is stronger evidence about the playback failure that was recorded.
 	r.manager.clients.Store("primary", &healthEvidenceClient{check: func(_ context.Context, name string) error {
 		if name == failedName {
+			checks.Add(1)
 			return errors.New("generic check unavailable")
+		}
+		if name == "video-001.mkv" && !resume.Load() {
+			return context.DeadlineExceeded
 		}
 		return nil
 	}})
@@ -135,6 +141,15 @@ func TestHealthRepeatedLinkRejectionMarksOnlyFailedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	health := r.probeEntry(t.Context(), "test", &candidate{name: item.Name}, newHealCache(), RepairRunOptions{}, false)
+	if health == nil || !health.Dirty || health.BrokenCount != 1 || health.BrokenFiles[0].Reason != link.CodeRepeatedLinkRejection ||
+		health.IncompleteReason != "probe_timeout" || len(health.FailedReads) != 1 {
+		t.Fatalf("lost a confirmed range during a partial check: %+v", health)
+	}
+	resume.Store(true)
+	health = NewRepair(m).probeEntry(t.Context(), "retry", &candidate{name: item.Name}, newHealCache(), RepairRunOptions{}, false)
+	if health == nil || health.Dirty || checks.Load() != 1 || len(health.FailedReads) != 1 {
+		t.Fatalf("failed range was repeated or discarded: %+v, calls=%d", health, checks.Load())
+	}
 	if health == nil || health.Status != storage.HealthBroken || health.BrokenCount != 1 ||
 		len(health.BrokenFiles) != 1 || health.BrokenFiles[0].FileName != failedName ||
 		health.BrokenFiles[0].Reason != link.CodeRepeatedLinkRejection {
@@ -305,11 +320,15 @@ func TestHealthMissingAndLegacyRangeEvidenceStaysIncomplete(t *testing.T) {
 		t.Fatalf("legacy range cleared: %s", outcome)
 	}
 	h, _ := r.manager.storage.GetEntryHealth(item.Name)
-	if !h.Dirty || h.Status == storage.HealthHealthy {
+	if !h.Dirty || h.Status == storage.HealthHealthy || h.IncompleteReason != "failed_range_evidence_unavailable" || h.DirtyReason != "read_failure:timeout" {
 		t.Fatalf("legacy evidence cleared: %+v", h)
 	}
 	h.FailedReads = []storage.FailedReadRange{{InfoHash: "other", FileName: "video-000.mkv", Length: 10}}
-	if _, err := failedRangesFor(h, item); err == nil {
+	if _, err := failedRangesFor(h, item); err == nil || err.Error() != "failed_range_evidence_incomplete" {
+		t.Fatal("partial range evidence was treated as complete")
+	}
+	h.FailedReadsIncomplete = false
+	if _, err := failedRangesFor(h, item); err == nil || err.Error() != "failed_range_identity_changed" {
 		t.Fatal("mismatched owner accepted")
 	}
 }
@@ -347,7 +366,7 @@ func TestHealthFailedTorrentRangeRequiresActualBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	h = r.probeEntry(context.Background(), "test", &candidate{name: item.Name}, newHealCache(), RepairRunOptions{}, false)
-	if h == nil || h.Status == storage.HealthHealthy || !h.Dirty || len(h.FailedReads) != 1 {
+	if h == nil || h.Status == storage.HealthHealthy || !h.Dirty || len(h.FailedReads) != 1 || h.IncompleteReason != "failed_range_check_incomplete" {
 		t.Fatalf("truncated failed range cleared: %+v", h)
 	}
 }

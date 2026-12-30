@@ -100,6 +100,78 @@ test('dirty, undated and overdue checks stay distinct from verified success', ()
     assert.equal(manager.checkStatus(row),'repairing');
 });
 
+test('partial checks show grouped reasons and confirmed failures without offering replacement', () => {
+    const {manager, row} = fixture();
+    document.createElement = tag => ({
+        tag, dataset:{}, children:[], append(...nodes) { this.children.push(...nodes); }, addEventListener() {},
+        set innerHTML(_) { assert.fail('file names must be plain text'); }
+    });
+    const text = node => [node.textContent, ...node.children.map(text)].join(' ');
+    const render = h => {
+        const detail = document.createElement('div');
+        assert.equal(manager.checkStatus(h), 'incomplete');
+        manager.issueDetails(detail, h, 'incomplete');
+        assert.doesNotMatch(text(detail), /Review replacement|Check by media ID|Find PAR2/);
+        return text(detail);
+    };
+    const partial = {...row, dirty:true, dirty_reason:'read_failure:timeout', failure_reason:'hoster_unavailable',
+        broken_files:[{...row.broken_files[0], reason:'hoster_unavailable'}],
+        incomplete_files:['<slow>', 'other', 'unverified'], incomplete_reason:'check_timeout',
+        incomplete_reasons:{unverified:'failed_range_check_incomplete'}};
+    const message = render(partial);
+    assert.match(message, /entry check ran out of time.*2 files.*<slow> · other/);
+    assert.match(message, /could not verify all the bytes.*1 file.*unverified/);
+    assert.match(message, /movie.mkv.*hoster_unavailable/);
+    assert.match(message, /Recheck entry/);
+    const unknown = {...partial, status:'unknown', broken_files:[], incomplete_files:['one'], incomplete_reasons:{}};
+    assert.match(render({...unknown, incomplete_reason:'failed_range_evidence_unavailable'}), /range was not recorded/);
+    assert.match(render({...unknown, incomplete_reason:'failed_range_evidence_incomplete'}), /Only some failed playback ranges/);
+    assert.match(render({...unknown, incomplete_reason:undefined}), /Recheck this entry for details/);
+});
+
+test('Needs attention includes inconclusive checks while the review list stays broken-only', async () => {
+    const {manager,row,fields} = fixture();
+    Object.assign(fields, {issueTitle:{}, attentionNotice:{}, brokenCountBadge:{}});
+    delete manager.loadBroken;
+    const partial = {entry_name:'partial', status:'unknown', dirty:true, incomplete_reason:'probe_timeout'};
+    Object.assign(manager, {section:'attention', listRevision:0, showPage() {}, fetchJSON:async url => {
+        assert.match(url, /include_incomplete=true/);
+        return [partial, {entry_name:'waiting',status:'unknown',dirty:true}, row];
+    }});
+    await manager.loadBroken();
+    assert.deepEqual(manager.entries, [row, partial]);
+    assert.deepEqual(manager.eligibleEntries(), [row]);
+    assert.equal(fields.brokenCountBadge.textContent, 1);
+});
+
+test('Needs attention refreshes when a background check finishes with unchanged totals', async t => {
+    const {manager} = fixture();
+    delete manager.loadStatus;
+    let refreshes = 0;
+    Object.assign(manager, {
+        section:'attention', statusRevision:0, renderStatus() {},
+        loadBroken() { refreshes++; }
+    });
+    t.after(() => clearTimeout(manager.statusTimer));
+    async function poll(processed) {
+        manager.fetchJSON = async () => ({
+            health_counts:{broken:1, unknown:2}, event_queue:{processed}
+        });
+        await manager.loadStatus();
+    }
+    await poll(0);
+    assert.equal(refreshes, 0, 'opening the panel already loads the list');
+    await poll(1);
+    assert.equal(refreshes, 1, 'an unknown entry can now have an incomplete reason');
+    await poll(1);
+    assert.equal(refreshes, 1, 'unchanged polls should not reload the list');
+    await poll(3);
+    assert.equal(refreshes, 2, 'several completions need just one refresh');
+    manager.section = 'history';
+    await poll(4);
+    assert.equal(refreshes, 2, 'do not reload an inactive panel');
+});
+
 test('queue uses the verified name in the repair fragment and preserves the base path', () => {
     window.tessarrUtils = {joinURL:(base,path) => base+path};
     const dashboard = Object.create(globalThis.TessarrTorrentDashboard.prototype);

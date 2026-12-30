@@ -71,6 +71,7 @@ func submissionTestManager(t *testing.T, root string, providers ...debrid.Client
 	lifecycle := newEntryLifecycle()
 	m := &Manager{storage: store, queue: newQueue(store, "", lifecycle), entryLifecycle: lifecycle, logger: zerolog.Nop(),
 		clients: xsync.NewMap[string, debrid.Client](), arr: arr.NewStorage(), config: &config.Config{DownloadFolder: filepath.Join(root, "downloads")}}
+	m.initEntryCache()
 	for _, provider := range providers {
 		m.clients.Store(provider.Config().Name, provider)
 		m.config.Debrids = append(m.config.Debrids, provider.Config())

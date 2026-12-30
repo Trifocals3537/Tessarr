@@ -13,16 +13,35 @@ Every entry has exactly one health record with one of these statuses:
 
 | Status        | Meaning                                                        |
 |---------------|----------------------------------------------------------------|
-| `healthy`     | All probed files are reachable.                                |
+| `healthy`     | Every active file and required playback range passed.          |
 | `broken`      | At least one file failed its probe.                            |
 | `repairing`   | A sweep is currently probing or fixing this entry.             |
-| `unknown`     | Probe was inconclusive (no files broken, none confirmed OK).   |
+| `unknown`     | No failure is confirmed and verification is incomplete.       |
 | `stale`       | Last check is older than `recheck_interval`.                   |
 | `unsupported` | The entry has no probe path on this protocol.                  |
 
 Each record also stores the file fingerprint, last-checked / last-OK / last-failed timestamps, the next-due time, and the list of broken files (with their Arr IDs when the source is Arr).
 
 When an entry's file set changes, its fingerprint is invalidated and the entry is marked **dirty**, forcing a re-probe on the next sweep.
+
+### Incomplete checks
+
+Open **Repair → Needs attention** and expand an entry to see confirmed failures
+and the reasons other files still need checking. Expand a reason to see the
+affected filenames. An entry with a confirmed failure can be both `broken` and
+**Incomplete**. Replacement stays unavailable until the check finishes.
+
+Playback-triggered checks have a two-minute time limit. A retry can reuse
+completed file checks for up to 24 hours. A new failure signal, changed files,
+a different source or account, or different check settings invalidate saved
+results. A late reply after cancellation cannot confirm a failure. If the
+original failed byte range is missing, a successful general probe alone
+cannot verify that read.
+
+The health API lists unfinished files in `incomplete_files`. Each file uses
+`incomplete_reason` unless `incomplete_reasons` supplies a different code for
+that filename. For example, `check_timeout` means the entry reached its time
+limit and `probe_timeout` means an individual file check timed out.
 
 ### Sweeps
 
@@ -121,18 +140,16 @@ replacement. It must be requested explicitly and may read the full recovery
 set. Completed imports normally discard their original NZBs, so the first
 recovery generally needs the original NZB to be uploaded.
 
-### Optional NZB content verification
+### NZB content verification
 
-The normal NZB probe checks whether sampled articles are available. For a
-manual, deeper check, call `POST /api/repair/run` with
-`"verify_content": true`. After the availability probe succeeds, Tessarr
+The NZB health check first samples articles for availability. If that passes, Tessarr
 reads up to 512 logical bytes from the start of supported media files and
 checks for a recognized container signature.
 
 This mode is deliberately conservative:
 
-- It runs only when explicitly requested through the repair API. Imports,
-  scheduled sweeps, and single-entry UI rechecks remain availability-only.
+- Scheduled sweeps and individual rechecks both check supported file headers.
+  This does not change import acceptance.
 - Deep reads are serialized globally, use one NNTP connection, and disable
   read-ahead so they do not fan out into streaming-sized work. The bounded
   read normally fits within one article.
@@ -241,7 +258,7 @@ Completed receipts expire after 30 days; unfinished intent is never age-pruned.
 | `GET`    | `/api/repair/runs`                    | Run history.                                                             |
 | `GET`    | `/api/repair/runs/{id}`               | Run detail.                                                              |
 | `DELETE` | `/api/repair/runs`                    | Clear run history.                                                       |
-| `GET`    | `/api/repair/health`                  | List entry health (optional `?status=broken`).                           |
+| `GET`    | `/api/repair/health`                  | List entry health. Use `?status=broken&include_incomplete=true` for Needs attention. |
 | `GET`    | `/api/repair/health/{name}`           | Per-entry health, including the broken-file list.                        |
 | `POST`   | `/api/repair/health/{name}/check`     | Force-recheck this entry.                                                |
 | `POST`   | `/api/repair/recheck/media`           | Recheck a single Arr media item. Body: `{arr, media_id, fix}`. Repairs run through Arr. |

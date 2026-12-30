@@ -184,7 +184,7 @@ func (s *Storage) retireEntryItemFile(name, filename string, expected *File, rep
 		h.Dirty, h.Cleared = true, false
 		h.DirtyReason = "file_retirement_pending"
 		h.DirtyRevision++
-		h.ProbeProgress = nil
+		h.invalidateProbe()
 		if err := s.putEntryHealthLocked(h); err != nil {
 			return nil, err
 		}
@@ -229,7 +229,7 @@ func (s *Storage) retireEntryItemFile(name, filename string, expected *File, rep
 	h.Status = HealthUnknown
 	h.LastRepairAt = time.Now()
 	h.NextCheckDueAt = time.Time{}
-	h.ProbeProgress = nil
+	h.invalidateProbe()
 	if err := s.putEntryHealthLocked(h); err != nil {
 		return nil, err
 	}
